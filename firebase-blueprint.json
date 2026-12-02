@@ -484,7 +484,7 @@
     },
     "teacherDailyQuota": {
       "title": "TeacherDailyQuota",
-      "description": "Tracks each teacher's daily 5-question lesson preparation limit",
+      "description": "Tracks teacher daily question preparation usage",
       "type": "object",
       "properties": {
         "id": { "type": "string", "description": "Deterministic ID schoolId_teacherCode_YYYY-MM-DD" },
@@ -492,11 +492,34 @@
         "teacherCode": { "type": "string", "description": "Teacher activation code" },
         "teacherName": { "type": "string", "description": "Teacher display name" },
         "date": { "type": "string", "description": "YYYY-MM-DD local date" },
-        "used": { "type": "boolean", "description": "Whether the daily quota of 5 questions has been used" },
-        "questionsCount": { "type": "number", "description": "Number of questions prepared today (5 max)" },
+        "used": { "type": "boolean", "description": "Whether the daily quota record was written" },
+        "questionsCount": { "type": "number", "description": "Number of questions prepared today" },
         "updatedAt": { "type": "number", "description": "Timestamp ms" }
       },
       "required": ["id", "schoolId", "teacherCode", "date", "used", "questionsCount"]
+    },
+    "monthlySubjectGrades": {
+      "title": "MonthlySubjectGrades",
+      "description": "Monthly subject grading record (Homework 20 + Oral 20 + Written 40 + Behavior 20 = 100) with closed-month principal unlock flag",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Deterministic ID sg_<school>_<grade>_<subject>_<month>_<year>" },
+        "recordType": { "type": "string", "description": "monthly_subject_grades" },
+        "schoolId": { "type": "string", "description": "School identifier" },
+        "grade": { "type": "string", "description": "Grade level (3..12)" },
+        "subject": { "type": "string", "description": "Canonical Arabic subject name" },
+        "month": { "type": "string", "description": "Academic month name in Arabic" },
+        "year": { "type": "number", "description": "Calendar year" },
+        "teacherId": { "type": "string", "description": "Teacher activation code" },
+        "teacherName": { "type": "string", "description": "Teacher display name" },
+        "isClosed": { "type": "boolean", "description": "True when month has been archived and closed" },
+        "principalUnlockedEdit": { "type": "boolean", "description": "True only when Principal explicitly unlocks a closed month for teacher editing" },
+        "unlockedBy": { "type": "string", "description": "Principal name who unlocked editing" },
+        "unlockedAt": { "type": "number", "description": "Unlock timestamp ms" },
+        "students": { "type": "object", "description": "Map of studentCode -> { oralScore (/20), writtenScore (/40), behaviorScore (/20) }" },
+        "updatedAt": { "type": "number", "description": "Last update timestamp ms" }
+      },
+      "required": ["id", "recordType", "schoolId", "grade", "subject", "month", "year", "isClosed", "students"]
     },
     "testConnection": {
       "title": "TestConnection",
@@ -568,8 +591,8 @@
       "description": "Collection storing archived monthly reports, daily statistics archives, weekly teacher activity archives, weekly student homework archives, and daily school activities archives"
     },
     "/monthlyGradebooks/{recordId}": {
-      "schema": "gradeRecord",
-      "description": "Collection storing archived monthly teacher gradebooks and rollover records"
+      "schema": "monthlySubjectGrades",
+      "description": "Collection storing 4-component monthly subject grade records (sg_*), archived monthly teacher gradebook snapshots (gb_*), and rollover metadata (meta_*)"
     },
     "/recommendations/{recId}": {
       "schema": "teacherRecommendation",

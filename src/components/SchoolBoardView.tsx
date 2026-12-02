@@ -25,6 +25,8 @@ import {
   normalizeGradeCode,
   SupervisorActivity,
   SupervisorActivityCategory,
+  ACADEMIC_YEAR_FULL_AR,
+  STANDARD_GRADE_OPTIONS,
 } from '../services/appData';
 
 interface SchoolBoardViewProps {
@@ -160,7 +162,7 @@ export const SchoolBoardView: React.FC<SchoolBoardViewProps> = ({
   const archivedPastDaysCount = allApprovedActivities.length - approvedActivities.length;
 
   const availableGradeKeys = useMemo(() => {
-    const base = new Set<string>(['7', '8', '9']);
+    const base = new Set<string>(STANDARD_GRADE_OPTIONS.map((g) => g.id));
     approvedActivities.forEach((act) => {
       const k = resolveActivityGradeKey(act.targetGrade);
       if (k !== 'عام') base.add(k);
@@ -227,6 +229,9 @@ export const SchoolBoardView: React.FC<SchoolBoardViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+            <span className="px-3 py-1.5 rounded-full bg-white/95 border border-[#C6DCF2] text-xs font-black text-[#1A3A5F] shadow-2xs">
+              {ACADEMIC_YEAR_FULL_AR}
+            </span>
             <span className="px-3 py-1.5 rounded-full bg-white/95 border border-[#C6DCF2] text-xs font-black text-[#1F5AAA] flex items-center gap-1.5 shadow-2xs">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
               <span>{totalBoardItems} منشور اليوم</span>

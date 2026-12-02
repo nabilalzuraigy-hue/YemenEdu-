@@ -15,6 +15,7 @@ import {
   onSnapshot,
   query,
   where,
+  arrayUnion,
 } from 'firebase/firestore';
 import {
   ref as storageRef,
@@ -93,12 +94,24 @@ export interface Textbook {
   updatedAt?: any;
 }
 
+export const ACADEMIC_YEAR_LABEL = '2026-2027';
+export const ACADEMIC_YEAR_FULL_AR = 'العام الدراسي 2026-2027';
+export const ACADEMIC_YEAR_HIJRI_GREGORIAN = '1447-1448هـ / 2026-2027م';
+
+export interface CircularReadReceipt {
+  code: string;
+  name?: string;
+  role: string;
+  grade?: string;
+  readAt: number;
+}
+
 export interface Announcement {
   id: string;
   title: string;
   content: string;
   target: 'all' | 'teachers' | 'students';
-  targetGrades?: string[]; // empty/undefined/['all'] => all grades, otherwise ['7', '8', ...]
+  targetGrades?: string[]; // empty/undefined/['all'] => all grades, otherwise ['3', ..., '12']
   priority: 'عاجل' | 'هام' | 'عادي';
   senderName: string;
   senderRoleAr: string;
@@ -106,6 +119,12 @@ export interface Announcement {
   createdAt: any;
   timestamp?: number;
   readCount?: number;
+  readByCodes?: string[];
+  readReceipts?: CircularReadReceipt[];
+  firstReadAt?: number;
+  lastReadAt?: number;
+  isArchivedByRead?: boolean;
+  archivedAt?: number;
 }
 
 export interface TeacherActivityArchiveItem {
@@ -271,6 +290,8 @@ export interface MonthlyReportRecord {
 }
 
 export const ACADEMIC_MONTHS = [
+  'يوليو',
+  'أغسطس',
   'سبتمبر',
   'أكتوبر',
   'نوفمبر',
@@ -286,6 +307,8 @@ export const ACADEMIC_MONTHS = [
 export const getCurrentAcademicMonth = (): string => {
   const m = new Date().getMonth();
   const map: Record<number, string> = {
+    6: 'يوليو',
+    7: 'أغسطس',
     8: 'سبتمبر',
     9: 'أكتوبر',
     10: 'نوفمبر',
@@ -310,6 +333,47 @@ export interface MonthlyGradebookStudent {
   percentage: number;
   rating: string;
   ratingBadgeColor?: string;
+  // Yemeni 4-component monthly breakdown (Total = 100)
+  homeworkCorrectCount?: number;
+  homeworkGivenCount?: number;
+  homeworkScore?: number; // out of 20
+  deliveryDaysCount?: number; // informational only
+  oralScore?: number | null; // out of 20
+  writtenScore?: number | null; // out of 40
+  behaviorScore?: number | null; // out of 20
+  monthTotal?: number; // out of 100
+  isComplete?: boolean;
+}
+
+export interface MonthlySubjectStudentManualScores {
+  studentCode: string;
+  studentName: string;
+  oralScore: number | null; // 0..20
+  writtenScore: number | null; // 0..40
+  behaviorScore: number | null; // 0..20
+  updatedBy?: string;
+  updatedAt?: number;
+}
+
+export interface MonthlySubjectGradesDoc {
+  id: string; // sg_${schoolSlug}_${grade}_${subjHash}_${monthHash}_${year}
+  recordType: 'monthly_subject_grades';
+  schoolId: string;
+  grade: string;
+  subject: string;
+  month: string;
+  year: number;
+  teacherId?: string;
+  teacherName?: string;
+  isClosed: boolean;
+  closedAt?: number;
+  closedAtFormatted?: string;
+  principalUnlockedEdit?: boolean;
+  unlockedBy?: string;
+  unlockedAt?: number;
+  unlockedAtFormatted?: string;
+  students: Record<string, MonthlySubjectStudentManualScores>;
+  updatedAt: number;
 }
 
 export interface MonthlyGradebookRecord {
@@ -327,6 +391,10 @@ export interface MonthlyGradebookRecord {
   questions?: Question[];
   totalStudents: number;
   averagePercentage: number;
+  isClosed?: boolean;
+  principalUnlockedEdit?: boolean;
+  unlockedBy?: string;
+  unlockedAt?: number;
 }
 
 export interface TeacherRecommendation {
@@ -553,10 +621,11 @@ export function normalizeGradeCode(gradeVal?: string, codeVal?: string): string 
   if (digitMatch) return digitMatch[1];
 
   const arNameMap: Array<[string, string]> = [
-    ['أول', '1'], ['اول', '1'],
-    ['ثاني عشر', '12'], ['حادي عشر', '11'], ['عاشر', '10'],
+    ['ثالث ثانوي', '12'], ['الثالث ثانوي', '12'], ['ثاني عشر', '12'],
+    ['ثاني ثانوي', '11'], ['الثاني ثانوي', '11'], ['حادي عشر', '11'],
+    ['اول ثانوي', '10'], ['أول ثانوي', '10'], ['الأول ثانوي', '10'], ['عاشر', '10'],
     ['تاسع', '9'], ['ثامن', '8'], ['سابع', '7'],
-    ['سادس', '6'], ['خامس', '5'], ['رابع', '4'], ['ثالث', '3'], ['ثاني', '2'],
+    ['سادس', '6'], ['خامس', '5'], ['رابع', '4'], ['ثالث', '3'], ['ثاني', '2'], ['أول', '1'], ['اول', '1'],
   ];
   for (const [token, id] of arNameMap) {
     if (g.includes(token)) return id;
@@ -565,6 +634,29 @@ export function normalizeGradeCode(gradeVal?: string, codeVal?: string): string 
   const codeMatch = c.match(/-(1[0-2]|[1-9])-/);
   if (codeMatch) return codeMatch[1];
   return g;
+}
+
+export function isCircularReadByUser(anc: Partial<Announcement>, userCode?: string): boolean {
+  const cleanCode = String(userCode || '').trim().toLowerCase();
+  if (!cleanCode) return false;
+  if (Array.isArray(anc?.readByCodes) && anc.readByCodes.some((c) => String(c || '').trim().toLowerCase() === cleanCode)) {
+    return true;
+  }
+  if (
+    Array.isArray(anc?.readReceipts) &&
+    anc.readReceipts.some((r) => String(r?.code || '').trim().toLowerCase() === cleanCode)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isCircularArchivedByRecipients(anc: Partial<Announcement>): boolean {
+  if (anc?.isArchivedByRead === true) return true;
+  if (Array.isArray(anc?.readByCodes) && anc.readByCodes.length > 0) return true;
+  if (Array.isArray(anc?.readReceipts) && anc.readReceipts.length > 0) return true;
+  if (typeof anc?.archivedAt === 'number' && anc.archivedAt > 0) return true;
+  return false;
 }
 
 export function doesAnnouncementMatchGrade(
@@ -800,25 +892,34 @@ export const SCHEDULE_PERIODS: Array<{ period: number; label: string }> = [
   { period: 6, label: 'السادسة' },
 ];
 
-export const GRADE_OPTIONS_12: Array<{ id: string; label: string }> = [
-  { id: '1', label: 'الصف الأول' },
-  { id: '2', label: 'الصف الثاني' },
-  { id: '3', label: 'الصف الثالث' },
-  { id: '4', label: 'الصف الرابع' },
-  { id: '5', label: 'الصف الخامس' },
-  { id: '6', label: 'الصف السادس' },
-  { id: '7', label: 'الصف السابع' },
-  { id: '8', label: 'الصف الثامن' },
-  { id: '9', label: 'الصف التاسع' },
-  { id: '10', label: 'الصف العاشر' },
-  { id: '11', label: 'الصف الحادي عشر' },
-  { id: '12', label: 'الصف الثاني عشر' },
+export const STANDARD_GRADE_OPTIONS: Array<{
+  id: string;
+  label: string;
+  shortLabel: string;
+  stage: 'الأساسي' | 'الثانوي';
+}> = [
+  { id: '3', label: 'الصف الثالث الأساسي', shortLabel: 'الثالث الأساسي', stage: 'الأساسي' },
+  { id: '4', label: 'الصف الرابع الأساسي', shortLabel: 'الرابع الأساسي', stage: 'الأساسي' },
+  { id: '5', label: 'الصف الخامس الأساسي', shortLabel: 'الخامس الأساسي', stage: 'الأساسي' },
+  { id: '6', label: 'الصف السادس الأساسي', shortLabel: 'السادس الأساسي', stage: 'الأساسي' },
+  { id: '7', label: 'الصف السابع الأساسي', shortLabel: 'السابع الأساسي', stage: 'الأساسي' },
+  { id: '8', label: 'الصف الثامن الأساسي', shortLabel: 'الثامن الأساسي', stage: 'الأساسي' },
+  { id: '9', label: 'الصف التاسع الأساسي', shortLabel: 'التاسع الأساسي', stage: 'الأساسي' },
+  { id: '10', label: 'الأول الثانوي', shortLabel: 'الأول الثانوي', stage: 'الثانوي' },
+  { id: '11', label: 'الثاني الثانوي', shortLabel: 'الثاني الثانوي', stage: 'الثانوي' },
+  { id: '12', label: 'الثالث الثانوي', shortLabel: 'الثالث الثانوي', stage: 'الثانوي' },
 ];
 
+export const GRADE_OPTIONS_12 = STANDARD_GRADE_OPTIONS;
+
 export function getGradeLabelAr(grade: string): string {
-  const clean = String(grade || '').trim();
-  const found = GRADE_OPTIONS_12.find((g) => g.id === clean);
-  return found ? found.label : clean ? `الصف ${clean}` : 'غير محدد';
+  const raw = String(grade || '').trim();
+  const norm = normalizeGradeCode(raw) || raw;
+  const found = STANDARD_GRADE_OPTIONS.find((g) => g.id === norm);
+  if (found) return found.label;
+  if (norm === '1') return 'الصف الأول الأساسي';
+  if (norm === '2') return 'الصف الثاني الأساسي';
+  return raw ? `الصف ${raw}` : 'غير محدد';
 }
 
 export interface ScheduleSlot {
@@ -1726,7 +1827,8 @@ class AppDataService {
       id: uniqueId,
       timestamp: nowMs,
       createdAt: new Date(nowMs).toLocaleDateString('ar-YE'),
-      readCount: 1,
+      readCount: 0,
+      readByCodes: [],
     };
     try {
       await setDoc(doc(db, 'announcements', newAnc.id), cleanFirestorePayload(newAnc));
@@ -1757,6 +1859,65 @@ class AppDataService {
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `announcements/${id}`);
     }
+  }
+
+  public async markCircularAsRead(
+    circularId: string,
+    reader: { code: string; name?: string; role: string; grade?: string }
+  ): Promise<void> {
+    if (!circularId || !reader?.code) return;
+    await ensureAuthReady();
+    const cleanCode = reader.code.trim();
+    const nowMs = Date.now();
+    const receipt: CircularReadReceipt = cleanFirestorePayload({
+      code: cleanCode,
+      name: reader.name?.trim() || cleanCode,
+      role: reader.role,
+      grade: reader.grade ? normalizeGradeCode(reader.grade) : undefined,
+      readAt: nowMs,
+    });
+
+    const existing = this.announcements.find((a) => a.id === circularId);
+    const existingReceipts = Array.isArray(existing?.readReceipts) ? existing.readReceipts : [];
+    const mergedReceipts = [
+      ...existingReceipts.filter((r) => String(r?.code || '').trim().toLowerCase() !== cleanCode.toLowerCase()),
+      receipt,
+    ];
+    const existingCodes = Array.isArray(existing?.readByCodes) ? existing.readByCodes : [];
+    const mergedCodes = Array.from(new Set([...existingCodes, cleanCode]));
+
+    const updatePayload = cleanFirestorePayload({
+      readByCodes: arrayUnion(cleanCode),
+      readReceipts: arrayUnion(receipt),
+      readCount: mergedCodes.length,
+      lastReadAt: nowMs,
+      firstReadAt: existing?.firstReadAt || nowMs,
+      isArchivedByRead: true,
+      archivedAt: existing?.archivedAt || nowMs,
+    });
+
+    try {
+      await setDoc(doc(db, 'circulars', circularId), updatePayload, { merge: true }).catch(() => {});
+      await setDoc(doc(db, 'announcements', circularId), updatePayload, { merge: true }).catch(() => {});
+    } catch (err) {
+      console.warn('Notice marking circular read:', err);
+    }
+
+    this.announcements = this.announcements.map((a) =>
+      a.id === circularId
+        ? {
+            ...a,
+            readByCodes: mergedCodes,
+            readReceipts: mergedReceipts,
+            readCount: mergedCodes.length,
+            firstReadAt: a.firstReadAt || nowMs,
+            lastReadAt: nowMs,
+            isArchivedByRead: true,
+            archivedAt: a.archivedAt || nowMs,
+          }
+        : a
+    );
+    this.notify();
   }
 
   // --- Teacher Recommendations (توصيات وتعليمات المعلم التربوية - غير محدودة ومعزولة تماماً بكل مدرسة وطالب) ---
@@ -1921,7 +2082,8 @@ class AppDataService {
       return 0;
     };
 
-    const grouped = new Map<string, { grade: '7' | '8' | '9'; dayKey: string; items: HomeworkSubmission[]; maxTs: number }>();
+    const validGradeIds = new Set(STANDARD_GRADE_OPTIONS.map((g) => g.id));
+    const grouped = new Map<string, { grade: string; dayKey: string; items: HomeworkSubmission[]; maxTs: number }>();
 
     for (const sub of submissionsList) {
       const ts = resolveSubTs(sub);
@@ -1931,7 +2093,7 @@ class AppDataService {
       if (!isRolledOver) continue;
 
       const normGrade = normalizeGradeCode(sub.grade || sub.class, sub.studentCode);
-      if (normGrade !== '7' && normGrade !== '8' && normGrade !== '9') continue;
+      if (!normGrade || !validGradeIds.has(normGrade)) continue;
 
       const mapKey = `${normGrade}_${dayKey}`;
       const existing = grouped.get(mapKey);
@@ -2260,10 +2422,8 @@ class AppDataService {
 
     const gradeArabicLabel = (g?: string): string => {
       const s = String(g || '').trim();
-      if (s === '7' || s.includes('سابع')) return 'الصف السابع';
-      if (s === '8' || s.includes('ثامن')) return 'الصف الثامن';
-      if (s === '9' || s.includes('تاسع')) return 'الصف التاسع';
-      return s ? `الصف ${s}` : 'جميع الصفوف';
+      if (!s) return 'جميع الصفوف';
+      return getGradeLabelAr(s);
     };
 
     // Map any timestamp to its school-week Thursday (Sat..Thu -> that week's Thu; Fri -> next Thu)
@@ -2554,7 +2714,10 @@ class AppDataService {
   public async archiveMonthlyGradebook(record: MonthlyGradebookRecord): Promise<void> {
     await ensureAuthReady();
     try {
-      await setDoc(doc(db, 'monthlyGradebooks', record.id), cleanFirestorePayload(record));
+      await setDoc(
+        doc(db, 'monthlyGradebooks', record.id),
+        cleanFirestorePayload({ ...record, isClosed: true })
+      );
       console.log(`✅ Archived monthly gradebook: ${record.id}`);
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `monthlyGradebooks/${record.id}`);
@@ -2566,7 +2729,10 @@ class AppDataService {
     try {
       const q = query(collection(db, 'monthlyGradebooks'), where('schoolId', '==', schoolId));
       const snap = await getDocs(q);
-      let list = snap.docs.map((d) => d.data() as MonthlyGradebookRecord);
+      let list = snap.docs
+        .map((d) => ({ ...d.data(), id: d.id } as any))
+        .filter((d) => !String(d.id || '').startsWith('meta_') && !String(d.id || '').startsWith('sg_') && d.recordType !== 'monthly_subject_grades')
+        .map((d) => d as MonthlyGradebookRecord);
       if (grade) {
         list = list.filter((r) => !r.grade || r.grade === grade);
       }
@@ -2580,8 +2746,154 @@ class AppDataService {
     }
   }
 
+  public async saveMonthlySubjectManualGrades(params: {
+    docId: string;
+    schoolId: string;
+    grade: string;
+    subject: string;
+    month: string;
+    year: number;
+    teacherId?: string;
+    teacherName?: string;
+    students: Record<string, MonthlySubjectStudentManualScores>;
+    isClosed?: boolean;
+    principalUnlockedEdit?: boolean;
+    hasPrincipalPermission?: boolean;
+    archiveRecordToSync?: MonthlyGradebookRecord | null;
+  }): Promise<void> {
+    await ensureAuthReady();
+
+    // 1. Validate every student's manual scores (Oral <= 20, Written <= 40, Behavior <= 20, no negatives)
+    for (const entry of Object.values(params.students || {})) {
+      const checks: Array<{ val: number | null; max: number; label: string }> = [
+        { val: entry.oralScore, max: 20, label: 'الشفهي' },
+        { val: entry.writtenScore, max: 40, label: 'التحريري' },
+        { val: entry.behaviorScore, max: 20, label: 'السلوك' },
+      ];
+      for (const chk of checks) {
+        if (chk.val !== null && chk.val !== undefined) {
+          const n = Number(chk.val);
+          if (!Number.isFinite(n) || n < 0 || n > chk.max) {
+            throw new Error(
+              `خطأ إدخال للطالب (${entry.studentName}): درجة (${chk.label}) يجب أن تكون بين 0 و ${chk.max}. يُمنع حفظ درجة أكبر من النهاية.`
+            );
+          }
+        }
+      }
+    }
+
+    // 2. Check closed-month lock invariant on server document as well
+    const docRef = doc(db, 'monthlyGradebooks', params.docId);
+    let existingDoc: Partial<MonthlySubjectGradesDoc> | null = null;
+    try {
+      const snap = await getDoc(docRef);
+      if (snap.exists()) {
+        existingDoc = snap.data() as MonthlySubjectGradesDoc;
+      }
+    } catch {
+      // ignore read check failure offline; fall back to caller state
+    }
+
+    const effectiveIsClosed = Boolean(existingDoc?.isClosed ?? params.isClosed);
+    const effectiveUnlocked = Boolean(existingDoc?.principalUnlockedEdit ?? params.principalUnlockedEdit);
+    if (effectiveIsClosed && !effectiveUnlocked && !params.hasPrincipalPermission) {
+      throw new Error('هذا الشهر مغلق ومؤرشف — لا يُسمح بتعديله إلا بصلاحية مدير المدرسة.');
+    }
+
+    const now = Date.now();
+    const payload: MonthlySubjectGradesDoc = cleanFirestorePayload({
+      id: params.docId,
+      recordType: 'monthly_subject_grades',
+      schoolId: params.schoolId,
+      grade: params.grade,
+      subject: params.subject,
+      month: params.month,
+      year: params.year,
+      teacherId: params.teacherId || existingDoc?.teacherId || '',
+      teacherName: params.teacherName || existingDoc?.teacherName || '',
+      isClosed: effectiveIsClosed,
+      closedAt: existingDoc?.closedAt,
+      closedAtFormatted: existingDoc?.closedAtFormatted,
+      principalUnlockedEdit: effectiveUnlocked,
+      unlockedBy: existingDoc?.unlockedBy,
+      unlockedAt: existingDoc?.unlockedAt,
+      unlockedAtFormatted: existingDoc?.unlockedAtFormatted,
+      students: params.students,
+      updatedAt: now,
+    });
+
+    try {
+      await setDoc(docRef, payload, { merge: true });
+      if (params.archiveRecordToSync && params.archiveRecordToSync.id) {
+        await setDoc(
+          doc(db, 'monthlyGradebooks', params.archiveRecordToSync.id),
+          cleanFirestorePayload(params.archiveRecordToSync),
+          { merge: true }
+        );
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `monthlyGradebooks/${params.docId}`);
+    }
+  }
+
+  public async setClosedMonthEditPermission(params: {
+    docId: string;
+    schoolId: string;
+    grade: string;
+    subject: string;
+    month: string;
+    year: number;
+    allowEdit: boolean;
+    principalName: string;
+    existingStudents?: Record<string, MonthlySubjectStudentManualScores>;
+    archiveRecordId?: string;
+  }): Promise<void> {
+    await ensureAuthReady();
+    const now = Date.now();
+    const formatted = formatArabicDateTime(new Date(now));
+    const docRef = doc(db, 'monthlyGradebooks', params.docId);
+
+    const payload: Record<string, any> = {
+      id: params.docId,
+      recordType: 'monthly_subject_grades',
+      schoolId: params.schoolId,
+      grade: params.grade,
+      subject: params.subject,
+      month: params.month,
+      year: params.year,
+      isClosed: true,
+      principalUnlockedEdit: Boolean(params.allowEdit),
+      unlockedBy: params.allowEdit ? params.principalName : '',
+      unlockedAt: params.allowEdit ? now : 0,
+      unlockedAtFormatted: params.allowEdit ? formatted : '',
+      updatedAt: now,
+    };
+
+    if (params.existingStudents) {
+      payload.students = params.existingStudents;
+    }
+
+    try {
+      await setDoc(docRef, cleanFirestorePayload(payload), { merge: true });
+      if (params.archiveRecordId) {
+        await setDoc(
+          doc(db, 'monthlyGradebooks', params.archiveRecordId),
+          cleanFirestorePayload({
+            isClosed: true,
+            principalUnlockedEdit: Boolean(params.allowEdit),
+            unlockedBy: params.allowEdit ? params.principalName : '',
+            unlockedAt: params.allowEdit ? now : 0,
+          }),
+          { merge: true }
+        );
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `monthlyGradebooks/${params.docId}`);
+    }
+  }
+
   // --- Questions (Unlimited per school, strictly isolated by schoolId) ---
-  public getQuestions(grade?: '7' | '8' | '9', subject?: string, schoolId?: string): Question[] {
+  public getQuestions(grade?: string, subject?: string, schoolId?: string): Question[] {
     if (!schoolId || !schoolId.trim()) {
       return [];
     }
@@ -2632,6 +2944,7 @@ class AppDataService {
     const now = new Date();
     const newQ: Question = {
       ...q,
+      points: 5, // Strictly 5 points per homework question (0 or 5 only)
       id: (q as any).id || `q-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       createdAt: (q as any).createdAt || now.toISOString(),
       createdAtFormatted: (q as any).createdAtFormatted || formatArabicDateTime(now),
@@ -2697,12 +3010,16 @@ class AppDataService {
 
   public async lockAndGradeSubmission(id: string, score: number, teacherFeedback: string, gradedBy?: string): Promise<void> {
     await ensureAuthReady();
+    if (score !== 0 && score !== 5) {
+      throw new Error('درجة السؤال الواحد في الواجب يجب أن تكون إما 5 (صح) أو 0 (خطأ) فقط، ويُمنع إدخال كسر أو أي رقم آخر.');
+    }
     try {
       await setDoc(
         doc(db, 'submissions', id),
         {
           score,
           maxScore: 5,
+          isCorrect: score === 5,
           teacherFeedback,
           status: 'graded',
           isLocked: true,
@@ -2891,6 +3208,14 @@ class AppDataService {
 
   public async addGrade(record: Omit<GradeRecord, 'id' | 'date'>): Promise<GradeRecord> {
     await ensureAuthReady();
+    const obtainedNum = Number(record.obtained !== undefined ? record.obtained : (record.score ?? 0));
+    const totalNum = Number(record.total !== undefined ? record.total : (record.maxScore ?? 5));
+    if (!Number.isFinite(obtainedNum) || !Number.isFinite(totalNum) || obtainedNum < 0 || obtainedNum > totalNum) {
+      throw new Error('خطأ إدخال: الدرجة الحاصلة أكبر من النهاية العظمى أو غير صالحة. يُمنع الحفظ.');
+    }
+    if (record.questionId && obtainedNum !== 0 && obtainedNum !== 5) {
+      throw new Error('درجة السؤال الواحد في الواجب يجب أن تكون إما 5 (صح) أو 0 (خطأ) فقط.');
+    }
     const newGrade: GradeRecord = {
       ...record,
       id: `grd-${Date.now()}-${Math.floor(Math.random() * 1000)}`,

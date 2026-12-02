@@ -10,8 +10,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const MODEL_ID = 'gemini-4-hydrogen';
-const FALLBACK_MODEL_ID = 'gemini-3.1-flash-lite';
+const MODEL_ID = 'gemini-3.1-flash-lite';
+const FALLBACK_MODEL_ID = 'gemini-4-hydrogen';
+const TRANSCRIBE_MODEL_ID = 'gemini-3.5-transcribe';
 
 function extractBase64Image(rawInput: string, fallbackMime = 'image/jpeg'): { data: string; mimeType: string } {
   const trimmed = (rawInput || '').trim();
@@ -48,6 +49,8 @@ function isTransientGeminiError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err || '');
   const lower = msg.toLowerCase();
   return (
+    lower.includes('500') ||
+    lower.includes('502') ||
     lower.includes('503') ||
     lower.includes('504') ||
     lower.includes('deadline_exceeded') ||
@@ -107,24 +110,29 @@ function formatGeminiErrorMessage(err: unknown, fallbackArabic: string): string 
 async function generateContentWithRetry(
   ai: GoogleGenAI,
   params: Parameters<GoogleGenAI['models']['generateContent']>[0],
-  maxAttempts = 2
+  maxAttempts = 4,
+  options?: { allowFallback?: boolean }
 ) {
   let lastErr: unknown;
+  const primaryModel = params.model;
+  const allowFallback = options?.allowFallback !== false && primaryModel !== TRANSCRIBE_MODEL_ID;
+  const fallbackModel = primaryModel === MODEL_ID ? FALLBACK_MODEL_ID : MODEL_ID;
+
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const useFallback = attempt > 1 && params.model === MODEL_ID;
-      const attemptParams = useFallback
-        ? {
-            ...params,
-            model: FALLBACK_MODEL_ID,
-            config: params.config
-              ? {
-                  ...params.config,
-                  thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-                }
-              : undefined,
-          }
-        : params;
+      // Primary is always tried first; fallback (gemini-4-hydrogen) is used only on failure when allowed
+      const activeModel = allowFallback && attempt % 2 === 0 ? fallbackModel : primaryModel;
+      const baseConfig = params.config ? { ...params.config } : undefined;
+      if (baseConfig && 'thinkingConfig' in baseConfig) {
+        baseConfig.thinkingConfig = {
+          thinkingLevel: ThinkingLevel.LOW,
+        };
+      }
+      const attemptParams = {
+        ...params,
+        model: activeModel,
+        ...(baseConfig ? { config: baseConfig } : {}),
+      };
       return await ai.models.generateContent(attemptParams);
     } catch (err) {
       lastErr = err;
@@ -135,8 +143,8 @@ async function generateContentWithRetry(
       }
       const isQuotaBurst = errMsg.toLowerCase().includes('429') || errMsg.toLowerCase().includes('resource_exhausted');
       const delayMs = isQuotaBurst
-        ? 1500
-        : Math.round(500 * Math.pow(2, attempt - 1) + Math.random() * 200);
+        ? 1800 * attempt
+        : Math.round(900 * Math.pow(1.8, attempt - 1) + Math.random() * 250);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
@@ -236,7 +244,7 @@ async function startServer() {
       const img = extractBase64Image(imageBase64, mimeType || 'image/jpeg');
 
       const response = await generateContentWithRetry(ai, {
-        model: FALLBACK_MODEL_ID,
+        model: MODEL_ID,
         contents: [
           {
             role: 'user',
@@ -262,7 +270,7 @@ async function startServer() {
           },
         ],
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -327,7 +335,7 @@ async function startServer() {
       const img = extractBase64Image(imageBase64, mimeType || 'image/jpeg');
 
       const response = await generateContentWithRetry(ai, {
-        model: FALLBACK_MODEL_ID,
+        model: MODEL_ID,
         contents: [
           {
             role: 'user',
@@ -354,7 +362,7 @@ async function startServer() {
           },
         ],
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -440,11 +448,11 @@ async function startServer() {
         },
       };
 
-      // Step 1: Transcribe audio cleanly using gemini-3.5-transcribe (fallback to gemini-4-hydrogen if container format fails)
-      let transcript = '';
-      try {
-        const transcribeRes = await generateContentWithRetry(ai, {
-          model: 'gemini-3.5-transcribe',
+      // Step 1: Transcribe audio strictly using gemini-3.5-transcribe (never send audio to gemini-4-hydrogen)
+      const transcribeRes = await generateContentWithRetry(
+        ai,
+        {
+          model: TRANSCRIBE_MODEL_ID,
           contents: {
             parts: [
               audioPart,
@@ -453,18 +461,25 @@ async function startServer() {
               },
             ],
           },
-        }, 2);
-        transcript = (transcribeRes.text || '').trim();
-      } catch (transcribeErr) {
-        console.warn('[Gemini Transcribe fallback to 4-hydrogen]:', transcribeErr);
+        },
+        2,
+        { allowFallback: false }
+      );
+      const transcript = (transcribeRes.text || '').trim();
+
+      if (!transcript) {
+        res.status(502).json({
+          error: 'لم يتم التقاط كلام واضح من التسجيل الصوتي، يرجى التحدث بوضوح والمحاولة مرة أخرى.',
+        });
+        return;
       }
 
       const contextDesc = `التصنيف: ${category || 'تقرير'} (${subType || 'عام'})، الصف: ${targetGrade || 'الكل'}، الفصل: ${targetClass || 'الكل'}، التاريخ: ${activityDate || ''}`;
 
-      if (transcript) {
-        const formalRes = await generateContentWithRetry(ai, {
-          model: MODEL_ID,
-          contents: `أنت سكرتير إداري وتربوي محترف في مدرسة يمنية.
+      // Step 2: Draft formal Arabic report from transcript text using Gemini 3.1 Flash-Lite (Hydrogen fallback only on failure)
+      const formalRes = await generateContentWithRetry(ai, {
+        model: MODEL_ID,
+        contents: `أنت سكرتير إداري وتربوي محترف في مدرسة يمنية.
 سياق المنشور: ${contextDesc}
 النص الأصلي الذي نطقه المشرف (قد يكون باللهجة العامية):
 """
@@ -475,70 +490,31 @@ ${transcript}
 1) صغ عنواناً رسمياً موجزاً ومناسباً في حقل suggestedTitle.
 2) صغ من النص الأصلي تقريراً/وصفاً رسمياً مرتباً ومختصراً باللغة العربية الفصحى السليمة في حقل formalReport (بدون حشو أو مبالغة أو اختلاق وقائع غير موجودة في كلام المشرف، وبنقاط منظمة أو فقرة مهنية قصيرة واضحة).
 أعد النتيجة بصيغة JSON فقط.`,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                suggestedTitle: { type: Type.STRING },
-                formalReport: { type: Type.STRING },
-              },
-              required: ['suggestedTitle', 'formalReport'],
-            },
-          },
-        });
-
-        const parsed = JSON.parse(formalRes.text || '{}');
-        res.json({
-          transcript,
-          suggestedTitle: String(parsed.suggestedTitle || '').trim(),
-          formalReport: String(parsed.formalReport || '').trim(),
-        });
-        return;
-      }
-
-      // Single-step multimodal fallback if transcription model didn't extract text
-      const fallbackRes = await generateContentWithRetry(ai, {
-        model: MODEL_ID,
-        contents: {
-          parts: [
-            audioPart,
-            {
-              text: `استمع إلى التسجيل الصوتي للمشرف المدرسي (قد يتحدث بالعامية).
-سياق المنشور: ${contextDesc}
-المطلوب في JSON:
-1) transcript: تفريغ دقيق لما قاله المشرف كما نطقه.
-2) suggestedTitle: عنوان رسمي موجز ومناسب.
-3) formalReport: صياغة التقرير باللغة العربية الفصحى الرسمية المرتبة والمختصرة دون اختلاق معلومات غير مذكورة.`,
-            },
-          ],
-        },
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              transcript: { type: Type.STRING },
               suggestedTitle: { type: Type.STRING },
               formalReport: { type: Type.STRING },
             },
-            required: ['transcript', 'suggestedTitle', 'formalReport'],
+            required: ['suggestedTitle', 'formalReport'],
           },
         },
       });
 
-      const parsedFallback = JSON.parse(fallbackRes.text || '{}');
+      const parsed = JSON.parse(formalRes.text || '{}');
       res.json({
-        transcript: String(parsedFallback.transcript || '').trim(),
-        suggestedTitle: String(parsedFallback.suggestedTitle || '').trim(),
-        formalReport: String(parsedFallback.formalReport || '').trim(),
+        transcript,
+        suggestedTitle: String(parsed.suggestedTitle || '').trim(),
+        formalReport: String(parsed.formalReport || '').trim(),
       });
     } catch (error) {
       const msg = formatGeminiErrorMessage(error, 'تعذر تحويل التسجيل الصوتي إلى تقرير رسمي');
       console.error('[Gemini Voice Report Error]:', error);
-      res.status(500).json({ error: msg });
+      const statusCode = isTransientGeminiError(error) ? 503 : 500;
+      res.status(statusCode).json({ error: msg });
     }
   });
 
@@ -630,30 +606,36 @@ ${transcript}
     }
   });
 
-  // Teacher Lesson Question Preparation (Strictly gemini-3.1-flash-lite, max 5 compressed page images, customizable 5-question distribution + anti-cheat shuffling)
+  // Teacher Lesson Question Preparation (Supports compressed page images + extracted text from PDF/Word, customizable distribution + anti-cheat shuffling)
   app.post('/api/lesson/prepare-questions', async (req, res) => {
     try {
-      const { images, grade, subject, distribution, previousQuestions } = req.body || {};
+      const { images, lessonText, grade, subject, distribution, previousQuestions } = req.body || {};
 
-      if (!Array.isArray(images) || images.length === 0) {
-        res.status(400).json({ error: 'يرجى إرفاق صفحة واحدة على الأقل من الدرس.' });
+      const cleanLessonText = typeof lessonText === 'string' ? lessonText.trim().slice(0, 18000) : '';
+      const rawImages = Array.isArray(images) ? images.slice(0, 5) : [];
+
+      if (rawImages.length === 0 && cleanLessonText.length < 30) {
+        res.status(400).json({ error: 'يرجى إرفاق صفحة واحدة على الأقل أو ملف درس يحتوي على نص واضح.' });
         return;
       }
-      if (images.length > 5) {
+      if (Array.isArray(images) && images.length > 5) {
         res.status(400).json({ error: 'الحد الأقصى للدرس الواحد هو 5 صور أو صفحات فقط.' });
         return;
       }
 
-      const validImages = images
-        .slice(0, 5)
-        .filter((item: unknown) => item && typeof (item as { base64?: unknown }).base64 === 'string');
+      const validImages = rawImages.filter(
+        (item: unknown) =>
+          item &&
+          typeof (item as { base64?: unknown }).base64 === 'string' &&
+          String((item as { base64: string }).base64).trim().length > 0
+      ) as Array<{ base64: string; mimeType?: string }>;
 
-      if (validImages.length === 0) {
-        res.status(400).json({ error: 'لم يتم استلام صور صالحة من الدرس، يرجى المحاولة مرة أخرى.' });
+      if (validImages.length === 0 && cleanLessonText.length < 30) {
+        res.status(400).json({ error: 'لم يتم استلام محتوى صالح من الدرس، يرجى المحاولة مرة أخرى.' });
         return;
       }
 
-      for (const item of validImages as Array<{ base64: string; mimeType?: string }>) {
+      for (const item of validImages) {
         const mime = String(item.mimeType || 'image/jpeg').toLowerCase();
         if (mime.startsWith('video/')) {
           res.status(400).json({ error: 'ممنوع رفع الفيديو، يُسمح بالصور والملفات فقط.' });
@@ -701,10 +683,10 @@ ${transcript}
           : '';
 
       const ai = createGeminiClient(45000);
-      const pageParts = (validImages as Array<{ base64: string; mimeType?: string }>).flatMap((item, idx) => {
+      const pageParts = validImages.flatMap((item, idx) => {
         const img = extractBase64Image(item.base64, item.mimeType || 'image/jpeg');
         return [
-          { text: `صفحة الدرس رقم ${idx + 1} من ${validImages.length}:` },
+          { text: `صفحة ${idx + 1}/${validImages.length}:` },
           {
             inlineData: {
               mimeType: img.mimeType,
@@ -714,44 +696,37 @@ ${transcript}
         ];
       });
 
+      const textSection = cleanLessonText
+        ? `\nنص الدرس:\n"""\n${cleanLessonText}\n"""\n`
+        : '';
+
       const response = await generateContentWithRetry(
         ai,
         {
-          model: FALLBACK_MODEL_ID, // Strictly gemini-3.1-flash-lite (free-tier compatible)
+          model: MODEL_ID,
           contents: [
             {
               role: 'user',
               parts: [
                 ...pageParts,
                 {
-                  text: `أنت معلم خبير ومعدّ اختبارات تربوية متقنة للمرحلة الأساسية (الصف: ${grade || 'الأساسي'}، المادة: ${subject || 'عامة'}).
-اقرأ جميع صفحات الدرس المرفوعة أعلاه بالتسلسل من الصفحة 1 إلى الصفحة ${validImages.length} وافهمها معاً كدرس واحد متكامل متصل دون إغفال أي فكرة أو معلومة.
-
-شروط صارمة:
-1. اعتمد في صياغة الأسئلة على محتوى الصفحات المرفوعة فقط، ولا تضف أي معلومات من خارج الدرس.
-2. قبل كتابة الأسئلة، حدّد الفكرة الرئيسية للدرس كاملاً ثم استخرج ${totalQuestions} أفكار فرعية رئيسية تغطي كامل الدرس عبر كل الصفحات المرفوعة (بداية الدرس، وسط الدرس، ونهايته).
-3. أنشئ بالضبط ${totalQuestions} أسئلة بالتوزيع التالي حصراً:
-   ${mcqCount > 0 ? `- عدد (${mcqCount}) سؤال من نوع "mcq" (اختيار من متعدد): سؤال واضح + 4 خيارات مميزة + correctIndex من 0 إلى 3.` : ''}
-   ${tfCount > 0 ? `- عدد (${tfCount}) سؤال من نوع "true_false" (صح أو خطأ): عبارة خبرية دقيقة + خياران فقط ["صح", "خطأ"] + correctIndex (0 إذا كانت العبارة صحيحة، 1 إذا كانت العبارة خاطئة). نوّع بين الصح والخطأ ولا تجعل كل العبارات صحيحة.` : ''}
-   ${fillCount > 0 ? `- عدد (${fillCount}) سؤال من نوع "fill_blank" (أكمل العبارة): جملة ناقصة تحتوي على فراغ "......" في موضع كلمة أو مفهوم محوري + 4 خيارات للكلمة الناقصة + correctIndex من 0 إلى 3.` : ''}
-4. رتّب الأسئلة وفق هذه الأنواع بالضبط: [${expectedKinds.join(', ')}].
-5. يُمنع منعاً باتاً كتابة أسئلة سطحية أو نسخ جمل الكتاب حرفياً. صُغ كل سؤال بلغة عربية فصحى سليمة ومناسبة لمستوى الطالب، واجعل مواقع الإجابات الصحيحة متنوعة.${avoidBlock}
-أعد النتيجة بصيغة JSON مطابقة للبنية المطلوبة فقط.`,
+                  text: `معلم (${grade || 'الأساسي'} - ${subject || 'عامة'}). اعتمد فقط على محتوى الدرس أعلاه دون إضافة معلومات خارجية.${textSection}
+أنشئ بالضبط ${totalQuestions} أسئلة تغطي بداية ووسط ونهاية الدرس بالتوزيع: [${expectedKinds.join(', ')}].
+- mcq: سؤال واضح + 4 خيارات مميزة + correctIndex (0-3).
+- true_false: عبارة دقيقة + ["صح", "خطأ"] + correctIndex (0 صح، 1 خطأ) مع التنويع.
+- fill_blank: جملة بها فراغ "......" + 4 خيارات + correctIndex (0-3).
+صُغ الأسئلة بلغة عربية فصحى سليمة وتجنب النسخ الحرفي.${avoidBlock}
+أرجع JSON بالأسئلة فقط.`,
                 },
               ],
             },
           ],
           config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
               properties: {
-                lessonMainIdea: { type: Type.STRING },
-                subIdeas: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                },
                 questions: {
                   type: Type.ARRAY,
                   items: {
@@ -772,11 +747,11 @@ ${transcript}
                   },
                 },
               },
-              required: ['lessonMainIdea', 'subIdeas', 'questions'],
+              required: ['questions'],
             },
           },
         },
-        2
+        3
       );
 
       const parsed = JSON.parse(response.text || '{}');
@@ -859,15 +834,9 @@ ${transcript}
       });
     } catch (error) {
       console.error('[Lesson Prepare Questions Error]:', error);
-      const raw = error instanceof Error ? error.message : String(error || '');
-      const lower = raw.toLowerCase();
-      let safeMessage = 'تعذر تجهيز الأسئلة حالياً، يرجى المحاولة مرة أخرى.';
-      if (lower.includes('timeout') || lower.includes('aborted') || lower.includes('504') || lower.includes('deadline')) {
-        safeMessage = 'استغرق الاتصال بالخادم وقتاً أطول من المعتاد، يرجى المحاولة مرة أخرى.';
-      } else if (lower.includes('503') || lower.includes('unavailable') || lower.includes('overloaded') || lower.includes('429') || lower.includes('resource_exhausted')) {
-        safeMessage = 'الخادم مزدحم أو معلق مؤقتاً الآن، يرجى المحاولة مرة أخرى بعد قليل.';
-      }
-      res.status(500).json({ error: safeMessage });
+      const msg = formatGeminiErrorMessage(error, 'تعذر تجهيز الأسئلة حالياً، يرجى المحاولة مرة أخرى.');
+      const statusCode = isTransientGeminiError(error) ? 503 : 500;
+      res.status(statusCode).json({ error: msg });
     }
   });
 

@@ -16,30 +16,54 @@ import {
   ChevronLeft,
   Activity,
   AlertTriangle,
+  Megaphone,
+  CheckCircle2,
+  Eye,
+  Lock,
+  Unlock,
+  ShieldCheck,
 } from 'lucide-react';
 import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import {
+  ACADEMIC_YEAR_FULL_AR,
+  Announcement,
   HomeworkSubmission,
   Question,
+  STANDARD_GRADE_OPTIONS,
   appDataService,
   DailyStatsArchiveRecord,
   MonthlyReportRecord,
+  MonthlyGradebookRecord,
+  MonthlySubjectGradesDoc,
+  MonthlySubjectStudentManualScores,
+  doesAnnouncementMatchGrade,
+  formatAnnouncementTargetGradesAr,
+  formatArabicDateTime,
+  getGradeLabelAr,
   getQuestionTimestamp,
   getCurrentAcademicMonth,
   formatDayKeyFromTimestamp,
+  normalizeGradeCode,
 } from '../services/appData';
 import { authService, ActivationCodeRecord } from '../services/authService';
+import {
+  buildSubjectGradeDocId,
+  canonicalSubjectForGrading,
+  computeStudentSubjectMonthSummary,
+} from '../utils/gradingEngine';
 import {
   formatArabicSchoolName,
   formatRelativeTimeAr,
   getSchoolPrincipalName,
   isGenericPrincipalSender,
+  isSimulationAnnouncement,
   cleanPersonName,
 } from '../utils/schoolDisplay';
 
 interface PrincipalStatsTabProps {
   submissions: HomeworkSubmission[];
+  announcements?: Announcement[];
   schoolId?: string;
   schoolName?: string;
   principalName?: string;
@@ -47,6 +71,8 @@ interface PrincipalStatsTabProps {
 }
 
 const ACADEMIC_MONTHS = [
+  'يوليو',
+  'أغسطس',
   'سبتمبر',
   'أكتوبر',
   'نوفمبر',
@@ -79,6 +105,8 @@ const MONTH_NAME_TO_JS_INDEX: Record<string, number> = {
   'أبريل': 3,
   'مايو': 4,
   'يونيو': 5,
+  'يوليو': 6,
+  'أغسطس': 7,
   'سبتمبر': 8,
   'أكتوبر': 9,
   'نوفمبر': 10,
@@ -90,6 +118,7 @@ const GLASS_CARD_CLASS =
 
 export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
   submissions: initialSubmissions,
+  announcements = [],
   schoolId,
   schoolName = '',
   principalName = '',
@@ -98,18 +127,25 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
   const displaySchoolName = formatArabicSchoolName(schoolName, schoolId);
   const [reportMode, setReportMode] = useState<'weekly' | 'monthly' | 'cumulative'>('weekly');
   const [hoveredPoint, setHoveredPoint] = useState<number | null>(null);
-  const [selectedGradeFilter, setSelectedGradeFilter] = useState<'سابع' | 'ثامن' | 'تاسع'>('سابع');
+  const [selectedGradeCode, setSelectedGradeCode] = useState<string>('7');
+  const [circularScopeFilter, setCircularScopeFilter] = useState<'all' | 'grade'>('all');
+  const [selectedCircularStatId, setSelectedCircularStatId] = useState<string>('latest');
+  const [expandedCircularDetails, setExpandedCircularDetails] = useState<boolean>(false);
   const [liveSubmissions, setLiveSubmissions] = useState<HomeworkSubmission[]>(initialSubmissions);
   const [liveQuestions, setLiveQuestions] = useState<Question[]>([]);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [showAllActivities, setShowAllActivities] = useState(false);
 
   // Monthly Reports & Daily Auto-Archive State
-  const currentYear = new Date().getFullYear();
+  const currentYear = Math.max(2026, new Date().getFullYear());
   const [selectedMonth, setSelectedMonth] = useState<string>(() => getCurrentAcademicMonth());
   const [selectedYear, setSelectedYear] = useState<number>(currentYear);
   const [archivedReports, setArchivedReports] = useState<MonthlyReportRecord[]>([]);
   const [dailyArchivedStats, setDailyArchivedStats] = useState<DailyStatsArchiveRecord[]>([]);
+  const [subjectGradeDocs, setSubjectGradeDocs] = useState<MonthlySubjectGradesDoc[]>([]);
+  const [gbArchives, setGbArchives] = useState<MonthlyGradebookRecord[]>([]);
+  const [togglingLockId, setTogglingLockId] = useState<string | null>(null);
+  const [closedMonthsScope, setClosedMonthsScope] = useState<'grade' | 'all'>('grade');
   const [latestRolloverTs, setLatestRolloverTs] = useState<number>(0);
   const [registeredSchoolStudents, setRegisteredSchoolStudents] = useState<ActivationCodeRecord[]>(() =>
     schoolId
@@ -122,24 +158,34 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
           )
       : []
   );
+  const [registeredSchoolTeachers, setRegisteredSchoolTeachers] = useState<ActivationCodeRecord[]>(() =>
+    schoolId
+      ? authService
+          .getRegisteredCodes()
+          .filter(
+            (c) =>
+              c.role === 'teacher' &&
+              (c.schoolId || '').trim().toLowerCase() === schoolId.trim().toLowerCase()
+          )
+      : []
+  );
   const [isArchiving, setIsArchiving] = useState(false);
   const [archiveSuccessMsg, setArchiveSuccessMsg] = useState<string | null>(null);
 
-  // Sync registered student codes reactively
+  // Sync registered student and teacher codes reactively
   useEffect(() => {
     if (!schoolId) {
       setRegisteredSchoolStudents([]);
+      setRegisteredSchoolTeachers([]);
       return;
     }
     const normSchool = schoolId.trim().toLowerCase();
     const syncCodes = () => {
-      setRegisteredSchoolStudents(
-        authService
-          .getRegisteredCodes()
-          .filter(
-            (c) => c.role === 'student' && (c.schoolId || '').trim().toLowerCase() === normSchool
-          )
-      );
+      const codes = authService
+        .getRegisteredCodes()
+        .filter((c) => (c.schoolId || '').trim().toLowerCase() === normSchool);
+      setRegisteredSchoolStudents(codes.filter((c) => c.role === 'student'));
+      setRegisteredSchoolTeachers(codes.filter((c) => c.role === 'teacher'));
     };
     syncCodes();
     return authService.subscribe(syncCodes);
@@ -219,24 +265,38 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
     } catch {}
   }, [schoolId]);
 
-  // Listen to teacher rollover metadata so daily stats archive triggers right when rollover completes
+  // Listen to teacher rollover metadata, sg_* 4-component subject grades, and gb_* archived gradebooks
   useEffect(() => {
-    if (!schoolId) return;
+    if (!schoolId) {
+      setSubjectGradeDocs([]);
+      setGbArchives([]);
+      return;
+    }
+    const normSchool = schoolId.trim().toLowerCase();
     try {
       const qGb = query(collection(db, 'monthlyGradebooks'), where('schoolId', '==', schoolId));
       const unsub = onSnapshot(
         qGb,
         (snap) => {
           let maxTs = 0;
+          const sgList: MonthlySubjectGradesDoc[] = [];
+          const gbList: MonthlyGradebookRecord[] = [];
           snap.docs.forEach((d) => {
+            const data = d.data() as any;
+            if (data.schoolId && String(data.schoolId).trim().toLowerCase() !== normSchool) return;
             if (d.id.startsWith('meta_')) {
-              const data = d.data() as any;
               if (typeof data?.rolloverTimestamp === 'number' && data.rolloverTimestamp > maxTs) {
                 maxTs = data.rolloverTimestamp;
               }
+            } else if (d.id.startsWith('sg_') || data?.recordType === 'monthly_subject_grades') {
+              sgList.push({ ...data, id: d.id } as MonthlySubjectGradesDoc);
+            } else if (d.id.startsWith('gb_') || data?.roster) {
+              gbList.push({ ...data, id: d.id } as MonthlyGradebookRecord);
             }
           });
           setLatestRolloverTs(maxTs);
+          setSubjectGradeDocs(sgList);
+          setGbArchives(gbList.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)));
         },
         () => {}
       );
@@ -303,21 +363,17 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
     return () => clearInterval(timer);
   }, []);
 
-  // Strict Grade Matching Helper: keeps grades 7, 8, 9 completely isolated
+  // Strict Grade Matching Helper: keeps grades 3..12 completely isolated
   const matchesGrade = (gradeVal?: string, codeVal?: string): boolean => {
-    const g = String(gradeVal || '').trim().toLowerCase();
+    const tNorm = normalizeGradeCode(selectedGradeCode) || selectedGradeCode;
+    const gNorm = normalizeGradeCode(gradeVal);
+    if (gNorm && gNorm !== 'all') {
+      return gNorm === tNorm;
+    }
     const c = String(codeVal || '').trim().toUpperCase();
-
-    if (selectedGradeFilter === 'سابع') {
-      return g === '7' || g.includes('سابع') || g.includes('7') || c.includes('-7-') || c.startsWith('STU-7-');
-    }
-    if (selectedGradeFilter === 'ثامن') {
-      return g === '8' || g.includes('ثامن') || g.includes('8') || c.includes('-8-') || c.startsWith('STU-8-');
-    }
-    if (selectedGradeFilter === 'تاسع') {
-      return g === '9' || g.includes('تاسع') || g.includes('9') || c.includes('-9-') || c.startsWith('STU-9-');
-    }
-    return false;
+    const m = c.match(/^(?:STU|T)-(\d{1,2})-/);
+    if (m) return m[1] === tNorm;
+    return c.includes(`-${tNorm}-`);
   };
 
   // Filtered submissions by selected grade
@@ -455,25 +511,16 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
   > = {};
 
   allCodes.forEach((c) => {
-    let studentGrade = c.grade;
+    let studentGrade = normalizeGradeCode(c.grade) || c.grade;
     if (!studentGrade) {
-      if (c.code.includes('-7-')) studentGrade = '7';
-      else if (c.code.includes('-8-')) studentGrade = '8';
-      else if (c.code.includes('-9-')) studentGrade = '9';
+      const m = c.code.toUpperCase().match(/^(?:STU|T)-(\d{1,2})-/);
+      if (m) studentGrade = m[1];
     }
 
     studentMap[c.code] = {
       code: c.code,
       name: c.assignedToName || (c as any).name || 'طالب',
-      grade:
-        studentGrade ||
-        (selectedGradeFilter === 'سابع'
-          ? '7'
-          : selectedGradeFilter === 'ثامن'
-          ? '8'
-          : selectedGradeFilter === 'تاسع'
-          ? '9'
-          : '7'),
+      grade: studentGrade || selectedGradeCode,
       count: 0,
       totalScore: 0,
       maxScore: 0,
@@ -485,16 +532,15 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
     if (!matchesGrade(s.grade || s.class, sc)) return;
 
     if (!studentMap[sc]) {
-      let g = s.grade || s.class;
+      let g = normalizeGradeCode(s.grade || s.class) || s.grade || s.class;
       if (!g) {
-        if (sc.includes('-7-')) g = '7';
-        else if (sc.includes('-8-')) g = '8';
-        else if (sc.includes('-9-')) g = '9';
+        const m = sc.toUpperCase().match(/^(?:STU|T)-(\d{1,2})-/);
+        if (m) g = m[1];
       }
       studentMap[sc] = {
         code: sc,
         name: s.studentName || 'طالب',
-        grade: g || '7',
+        grade: g || selectedGradeCode,
         count: 0,
         totalScore: 0,
         maxScore: 0,
@@ -505,10 +551,73 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
     studentMap[sc].maxScore += Number(s.maxScore ?? 5);
   });
 
+  // Map 4-component student month totals (/100) from sg_* and gb_* records for the selected grade
+  const fourComponentTotalsByStudent: Record<string, number[]> = {};
+  const targetGradeNorm = normalizeGradeCode(selectedGradeCode) || selectedGradeCode;
+
+  // Prefer official archived rosters first if present for selectedMonth/Year or any archived month in this grade
+  const relevantGbArchives = gbArchives.filter(
+    (gb) => (normalizeGradeCode(gb.grade) || gb.grade) === targetGradeNorm
+  );
+  const relevantSgDocs = subjectGradeDocs.filter(
+    (sg) => (normalizeGradeCode(sg.grade) || sg.grade) === targetGradeNorm
+  );
+
+  const seenStudentMonthSubject = new Set<string>();
+  relevantGbArchives.forEach((gb) => {
+    const subjCanon = canonicalSubjectForGrading(gb.subject);
+    (gb.roster || []).forEach((r) => {
+      const codeKey = String(r.code || '').trim().toUpperCase();
+      if (!codeKey) return;
+      const dedupeKey = `${codeKey}_${subjCanon}_${gb.month}_${gb.year}`;
+      if (seenStudentMonthSubject.has(dedupeKey)) return;
+      seenStudentMonthSubject.add(dedupeKey);
+      const val =
+        typeof r.monthTotal === 'number'
+          ? r.monthTotal
+          : typeof r.percentage === 'number'
+          ? r.percentage
+          : 0;
+      if (!fourComponentTotalsByStudent[codeKey]) fourComponentTotalsByStudent[codeKey] = [];
+      fourComponentTotalsByStudent[codeKey].push(val);
+    });
+  });
+
+  relevantSgDocs.forEach((sg) => {
+    const subjCanon = canonicalSubjectForGrading(sg.subject);
+    Object.values(sg.students || {}).forEach((stEntry) => {
+      const codeKey = String(stEntry.studentCode || '').trim().toUpperCase();
+      if (!codeKey) return;
+      const dedupeKey = `${codeKey}_${subjCanon}_${sg.month}_${sg.year}`;
+      if (seenStudentMonthSubject.has(dedupeKey)) return;
+      seenStudentMonthSubject.add(dedupeKey);
+      const summary = computeStudentSubjectMonthSummary({
+        studentCode: stEntry.studentCode,
+        schoolId: schoolId || sg.schoolId || '',
+        subject: sg.subject,
+        grade: sg.grade,
+        month: sg.month,
+        allQuestions: liveQuestions,
+        allGrades: [],
+        allSubmissions: liveSubmissions,
+        archivedGradebooks: gbArchives,
+        subjectGradeDocs,
+      });
+      if (!fourComponentTotalsByStudent[codeKey]) fourComponentTotalsByStudent[codeKey] = [];
+      fourComponentTotalsByStudent[codeKey].push(summary.monthTotal);
+    });
+  });
+
   const studentPerformanceList = Object.values(studentMap)
     .map((st) => {
+      const codeKey = String(st.code || '').trim().toUpperCase();
+      const fourCompList = fourComponentTotalsByStudent[codeKey] || [];
       const gpa =
-        st.maxScore > 0 ? Math.round((st.totalScore / st.maxScore) * 100) : st.count > 0 ? 85 : 0;
+        fourCompList.length > 0
+          ? Math.round(fourCompList.reduce((acc, v) => acc + v, 0) / fourCompList.length)
+          : st.maxScore > 0
+          ? Math.round((st.totalScore / st.maxScore) * 100)
+          : 0;
       let status: 'ناجح' | 'راسب' | 'متميز' = 'ناجح';
       if (gpa >= 90) status = 'متميز';
       else if (gpa < 50) status = 'راسب';
@@ -580,20 +689,17 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
       : '';
 
   const gradeArabicLabel = (g?: string): string => {
-    const s = String(g || '').trim();
-    if (s === '7' || s.includes('سابع')) return 'الصف السابع';
-    if (s === '8' || s.includes('ثامن')) return 'الصف الثامن';
-    if (s === '9' || s.includes('تاسع')) return 'الصف التاسع';
-    return s ? `الصف ${s}` : `الصف ال${selectedGradeFilter}`;
+    const raw = String(g || '').trim();
+    if (!raw) return getGradeLabelAr(selectedGradeCode);
+    return getGradeLabelAr(raw);
   };
 
-  const normalizeGradeNum = (gradeVal?: string, codeVal?: string): '7' | '8' | '9' | '' => {
-    const g = String(gradeVal || '').trim().toLowerCase();
+  const normalizeGradeNum = (gradeVal?: string, codeVal?: string): string => {
+    const n = normalizeGradeCode(gradeVal);
+    if (n && n !== 'all') return n;
     const c = String(codeVal || '').trim().toUpperCase();
-    if (g === '7' || g.includes('سابع') || g.includes('7') || c.includes('-7-') || c.startsWith('STU-7-')) return '7';
-    if (g === '8' || g.includes('ثامن') || g.includes('8') || c.includes('-8-') || c.startsWith('STU-8-')) return '8';
-    if (g === '9' || g.includes('تاسع') || g.includes('9') || c.includes('-9-') || c.startsWith('STU-9-')) return '9';
-    return '';
+    const m = c.match(/^(?:STU|T)-(\d{1,2})-/);
+    return m ? m[1] : '';
   };
 
   const isSameLocalDay = (ts: number, refMs: number): boolean => {
@@ -714,10 +820,126 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
     }
   };
 
+  // Unified list of closed/archived subject-months for Principal Edit Unlock ("صلاحية المدير")
+  interface ClosedMonthManageItem {
+    sgDocId: string;
+    gbArchiveId?: string;
+    grade: string;
+    subject: string;
+    month: string;
+    year: number;
+    teacherName: string;
+    principalUnlockedEdit: boolean;
+    unlockedBy?: string;
+    unlockedAtFormatted?: string;
+    archivedAt?: string;
+    existingStudents?: Record<string, MonthlySubjectStudentManualScores>;
+    updatedAt: number;
+  }
+
+  const closedMonthItemsMap = new Map<string, ClosedMonthManageItem>();
+  subjectGradeDocs.forEach((sg) => {
+    if (!sg.isClosed) return;
+    const key = buildSubjectGradeDocId(
+      schoolId || sg.schoolId,
+      normalizeGradeCode(sg.grade) || sg.grade,
+      sg.subject,
+      sg.month,
+      sg.year
+    );
+    closedMonthItemsMap.set(key, {
+      sgDocId: sg.id || key,
+      grade: normalizeGradeCode(sg.grade) || sg.grade,
+      subject: canonicalSubjectForGrading(sg.subject),
+      month: sg.month,
+      year: sg.year,
+      teacherName: sg.teacherName || 'المعلم',
+      principalUnlockedEdit: Boolean(sg.principalUnlockedEdit),
+      unlockedBy: sg.unlockedBy,
+      unlockedAtFormatted: sg.unlockedAtFormatted,
+      archivedAt: sg.closedAtFormatted,
+      existingStudents: sg.students,
+      updatedAt: sg.updatedAt || sg.closedAt || 0,
+    });
+  });
+
+  gbArchives.forEach((gb) => {
+    if (gb.isClosed === false) return;
+    const normG = normalizeGradeCode(gb.grade) || gb.grade;
+    const key = buildSubjectGradeDocId(schoolId || gb.schoolId, normG, gb.subject, gb.month, gb.year);
+    const existing = closedMonthItemsMap.get(key);
+    if (existing) {
+      closedMonthItemsMap.set(key, {
+        ...existing,
+        gbArchiveId: gb.id,
+        archivedAt: existing.archivedAt || gb.archivedAt,
+        teacherName: existing.teacherName !== 'المعلم' ? existing.teacherName : gb.teacherName || 'المعلم',
+        principalUnlockedEdit:
+          existing.principalUnlockedEdit || Boolean(gb.principalUnlockedEdit),
+        updatedAt: Math.max(existing.updatedAt, gb.timestamp || 0),
+      });
+    } else {
+      closedMonthItemsMap.set(key, {
+        sgDocId: key,
+        gbArchiveId: gb.id,
+        grade: normG,
+        subject: canonicalSubjectForGrading(gb.subject),
+        month: gb.month,
+        year: gb.year,
+        teacherName: gb.teacherName || 'المعلم',
+        principalUnlockedEdit: Boolean(gb.principalUnlockedEdit),
+        unlockedBy: gb.unlockedBy,
+        archivedAt: gb.archivedAt,
+        updatedAt: gb.timestamp || 0,
+      });
+    }
+  });
+
+  const allClosedMonthsList = Array.from(closedMonthItemsMap.values()).sort(
+    (a, b) => b.updatedAt - a.updatedAt
+  );
+  const displayedClosedMonths =
+    closedMonthsScope === 'grade'
+      ? allClosedMonthsList.filter((item) => item.grade === targetGradeNorm)
+      : allClosedMonthsList;
+
+  const handleToggleClosedMonthEdit = async (item: ClosedMonthManageItem) => {
+    if (!schoolId) return;
+    setTogglingLockId(item.sgDocId);
+    try {
+      const nextAllow = !item.principalUnlockedEdit;
+      const mgrName =
+        (principalName && !isGenericPrincipalSender(principalName) ? principalName.trim() : '') ||
+        getSchoolPrincipalName(schoolId, schoolName);
+      await appDataService.setClosedMonthEditPermission({
+        docId: item.sgDocId,
+        schoolId,
+        grade: item.grade,
+        subject: item.subject,
+        month: item.month,
+        year: item.year,
+        allowEdit: nextAllow,
+        principalName: mgrName || 'مدير المدرسة',
+        existingStudents: item.existingStudents,
+        archiveRecordId: item.gbArchiveId,
+      });
+      setArchiveSuccessMsg(
+        nextAllow
+          ? `تم فتح الشهر المغلق (${item.month} ${item.year} — ${item.subject} / ${getGradeLabelAr(item.grade)}) للتعديل بصلاحية المدير.`
+          : `تم إعادة إغلاق شهر (${item.month} ${item.year} — ${item.subject} / ${getGradeLabelAr(item.grade)}) بنجاح.`
+      );
+      setTimeout(() => setArchiveSuccessMsg(null), 4500);
+    } catch (err) {
+      console.warn('Error toggling closed month permission:', err);
+    } finally {
+      setTogglingLockId(null);
+    }
+  };
+
   const getSubtitle = () => {
-    if (reportMode === 'weekly') return `${displaySchoolName} • تقرير يومي`;
-    if (reportMode === 'monthly') return `${displaySchoolName} — تقرير شهري وأرشيف`;
-    return `${displaySchoolName} — تقرير تراكمي سنوي`;
+    if (reportMode === 'weekly') return `${displaySchoolName} • تقرير يومي (${ACADEMIC_YEAR_FULL_AR})`;
+    if (reportMode === 'monthly') return `${displaySchoolName} — تقرير شهري وأرشيف (${ACADEMIC_YEAR_FULL_AR})`;
+    return `${displaySchoolName} — تقرير تراكمي سنوي (${ACADEMIC_YEAR_FULL_AR})`;
   };
 
   // Overdue Students (> 24 hours since question was published without submission, strictly grade-isolated)
@@ -765,10 +987,8 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
     (principalName && !isGenericPrincipalSender(principalName) ? principalName.trim() : '') ||
     getSchoolPrincipalName(schoolId, schoolName);
 
-  const selectedGradeCode =
-    selectedGradeFilter === 'سابع' ? '7' : selectedGradeFilter === 'ثامن' ? '8' : '9';
   const gradeDailyArchivedCount = dailyArchivedStats.filter(
-    (d) => d.grade === selectedGradeCode
+    (d) => (normalizeGradeCode(d.grade) || d.grade) === selectedGradeCode
   ).length;
   const todayDayKey = formatDayKeyFromTimestamp(nowTick);
   const todaySubmissionsCount = filteredSubmissions.filter((sub) => {
@@ -776,6 +996,148 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
     if (!ts) return false;
     return formatDayKeyFromTimestamp(ts) === todayDayKey && (!latestRolloverTs || ts >= latestRolloverTs);
   }).length;
+
+  // Circular Read & Remaining Counter Statistics
+  const sortedCirculars = [...announcements]
+    .filter((a) => !isSimulationAnnouncement(a))
+    .sort(
+      (a, b) =>
+        (b.timestamp || getQuestionTimestamp(b) || 0) -
+        (a.timestamp || getQuestionTimestamp(a) || 0)
+    );
+
+  const gradeFilteredCirculars = sortedCirculars.filter((a) =>
+    doesAnnouncementMatchGrade(a, selectedGradeCode)
+  );
+
+  const displayedCircularStatsList =
+    circularScopeFilter === 'grade' ? gradeFilteredCirculars : sortedCirculars;
+
+  const computeCircularStats = (anc: Announcement) => {
+    const pool =
+      anc.target === 'teachers'
+        ? registeredSchoolTeachers
+        : anc.target === 'students'
+        ? registeredSchoolStudents
+        : [...registeredSchoolTeachers, ...registeredSchoolStudents];
+
+    const eligible = pool.filter((c) => {
+      const userGrade =
+        normalizeGradeCode(c.grade || (c as any).class, c.code) || c.grade || (c as any).class;
+      return doesAnnouncementMatchGrade(anc, userGrade);
+    });
+
+    const receiptByCode = new Map<
+      string,
+      { code: string; name: string; role: string; grade?: string; readAt?: number }
+    >();
+    if (Array.isArray(anc.readReceipts)) {
+      anc.readReceipts.forEach((r) => {
+        const key = String(r?.code || '').trim().toLowerCase();
+        if (!key) return;
+        receiptByCode.set(key, {
+          code: r.code,
+          name: (r.name || r.code).trim(),
+          role: r.role,
+          grade: r.grade,
+          readAt: r.readAt,
+        });
+      });
+    }
+
+    const readCodeSet = new Set<string>(receiptByCode.keys());
+    if (Array.isArray(anc.readByCodes)) {
+      anc.readByCodes.forEach((code) => {
+        const key = String(code || '').trim().toLowerCase();
+        if (key) readCodeSet.add(key);
+      });
+    }
+
+    const readRecipients: Array<{
+      code: string;
+      name: string;
+      roleAr: string;
+      gradeLabel: string;
+      readAt?: number;
+    }> = [];
+    const remainingRecipients: Array<{
+      code: string;
+      name: string;
+      roleAr: string;
+      gradeLabel: string;
+    }> = [];
+
+    const seenEligibleCodes = new Set<string>();
+    eligible.forEach((c) => {
+      const key = String(c.code || '').trim().toLowerCase();
+      if (!key || seenEligibleCodes.has(key)) return;
+      seenEligibleCodes.add(key);
+
+      const uGrade = normalizeGradeCode(c.grade || (c as any).class, c.code) || c.grade || '';
+      const roleAr = c.role === 'teacher' ? 'معلم' : 'طالب';
+      const personName = cleanPersonName(c.assignedToName || (c as any).name || c.code);
+      const gradeLbl = uGrade ? getGradeLabelAr(uGrade) : 'الكل';
+
+      if (readCodeSet.has(key)) {
+        readRecipients.push({
+          code: c.code,
+          name: personName,
+          roleAr,
+          gradeLabel: gradeLbl,
+          readAt: receiptByCode.get(key)?.readAt,
+        });
+      } else {
+        remainingRecipients.push({
+          code: c.code,
+          name: personName,
+          roleAr,
+          gradeLabel: gradeLbl,
+        });
+      }
+    });
+
+    // Include any readers whose code was outside the cached local registry
+    readCodeSet.forEach((key) => {
+      if (!seenEligibleCodes.has(key)) {
+        const rec = receiptByCode.get(key);
+        const roleAr = rec?.role === 'teacher' ? 'معلم' : rec?.role === 'student' ? 'طالب' : 'مستفيد';
+        const gradeLbl = rec?.grade ? getGradeLabelAr(rec.grade) : '—';
+        readRecipients.push({
+          code: rec?.code || key,
+          name: cleanPersonName(rec?.name || rec?.code || key),
+          roleAr,
+          gradeLabel: gradeLbl,
+          readAt: rec?.readAt,
+        });
+      }
+    });
+
+    const readCount = readRecipients.length;
+    const totalTargets = Math.max(eligible.length, readCount);
+    const remainingCount = Math.max(0, totalTargets - readCount);
+    const readPercent = totalTargets > 0 ? Math.min(100, Math.round((readCount / totalTargets) * 100)) : 0;
+
+    return {
+      totalTargets,
+      readCount,
+      remainingCount,
+      readPercent,
+      readRecipients,
+      remainingRecipients,
+    };
+  };
+
+  const selectedCircularObj =
+    displayedCircularStatsList.length === 0
+      ? null
+      : selectedCircularStatId === 'latest'
+      ? displayedCircularStatsList[0]
+      : displayedCircularStatsList.find((c) => c.id === selectedCircularStatId) ||
+        displayedCircularStatsList[0];
+
+  const selectedCircularStats = selectedCircularObj
+    ? computeCircularStats(selectedCircularObj)
+    : null;
 
   const renderSubjectsProgressSection = (
     subjectsList: Array<{ name: string; count: number; percent: number }>
@@ -888,22 +1250,25 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
           </button>
         </div>
 
-        {/* Grade Isolation Bar (7th / 8th / 9th independent) */}
-        <div className="flex items-center justify-between gap-2 flex-wrap bg-white rounded-2xl border border-[#DCE7F3] px-3.5 py-2.5 shadow-xs">
-          <span className="text-xs font-black text-[#1A3A5F]">الصف الدراسي:</span>
+        {/* Grade Isolation Bar (Third Basic .. Third Secondary independent) */}
+        <div className="bg-white rounded-2xl border border-[#DCE7F3] px-3.5 py-2.5 shadow-xs space-y-2">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-black text-[#1A3A5F]">الصف الدراسي:</span>
+            <span className="text-[11px] font-bold text-[#1F5AAA]">{getGradeLabelAr(selectedGradeCode)}</span>
+          </div>
           <div className="flex items-center gap-1.5 flex-wrap">
-            {(['سابع', 'ثامن', 'تاسع'] as const).map((grade) => (
+            {STANDARD_GRADE_OPTIONS.map((g) => (
               <button
-                key={grade}
+                key={g.id}
                 type="button"
-                onClick={() => setSelectedGradeFilter(grade)}
+                onClick={() => setSelectedGradeCode(g.id)}
                 className={`px-3 py-1 rounded-xl text-[11px] font-black transition cursor-pointer whitespace-nowrap shrink-0 ${
-                  selectedGradeFilter === grade
+                  selectedGradeCode === g.id
                     ? 'bg-[#1F5AAA] text-white shadow-xs border border-[#194B91]'
                     : 'bg-[#F0F4F8] text-[#1A3A5F] border border-[#DCE7F3] hover:bg-[#E4EEF8]'
                 }`}
               >
-                {`الصف ال${grade}`}
+                {g.label}
               </button>
             ))}
           </div>
@@ -1015,6 +1380,295 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
               </div>
             </div>
           </div>
+
+          {/* كرت عداد الذين قرؤوا التعميم أو الملاحظة والمتبقي */}
+          <section className={`${GLASS_CARD_CLASS} p-4 sm:p-5 space-y-3.5`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-10 h-10 rounded-2xl bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2] flex items-center justify-center shrink-0">
+                  <Megaphone className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-sm sm:text-base font-black text-[#1A3A5F] truncate">
+                    عداد قراءة التعاميم والملاحظات
+                  </h2>
+                  <p className="text-[11px] text-[#5C7085] font-semibold">
+                    متابعة فورية لعدد الذين قرؤوا التعميم أو الملاحظة والمتبقي من المستهدفين
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCircularScopeFilter('all');
+                    setSelectedCircularStatId('latest');
+                  }}
+                  className={`px-2.5 py-1 rounded-xl text-[11px] font-black transition cursor-pointer border ${
+                    circularScopeFilter === 'all'
+                      ? 'bg-[#1F5AAA] text-white border-[#194B91]'
+                      : 'bg-[#F4F8FC] text-[#1A3A5F] border-[#DCE7F3] hover:bg-[#EEF5FC]'
+                  }`}
+                >
+                  كل التعاميم ({sortedCirculars.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCircularScopeFilter('grade');
+                    setSelectedCircularStatId('latest');
+                  }}
+                  className={`px-2.5 py-1 rounded-xl text-[11px] font-black transition cursor-pointer border ${
+                    circularScopeFilter === 'grade'
+                      ? 'bg-[#1F5AAA] text-white border-[#194B91]'
+                      : 'bg-[#F4F8FC] text-[#1A3A5F] border-[#DCE7F3] hover:bg-[#EEF5FC]'
+                  }`}
+                >
+                  {getGradeLabelAr(selectedGradeCode)} ({gradeFilteredCirculars.length})
+                </button>
+              </div>
+            </div>
+
+            {!selectedCircularObj || !selectedCircularStats ? (
+              <div className="rounded-2xl bg-[#F4F8FC] border border-[#DCE7F3] p-5 text-center space-y-2">
+                <p className="text-xs font-bold text-[#5C7085]">
+                  لا توجد تعاميم أو ملاحظات منشورة مطابقة حالياً.
+                </p>
+                <div className="grid grid-cols-3 gap-2 max-w-md mx-auto pt-1">
+                  <div className="bg-white rounded-xl p-2 border border-[#DCE7F3]">
+                    <span className="text-[10px] font-bold text-[#5C7085] block">المستهدفون</span>
+                    <span className="text-lg font-black text-[#1A3A5F] tabular-nums">0</span>
+                  </div>
+                  <div className="bg-emerald-50 rounded-xl p-2 border border-emerald-200">
+                    <span className="text-[10px] font-bold text-emerald-800 block">الذين قرؤوا</span>
+                    <span className="text-lg font-black text-emerald-700 tabular-nums">0</span>
+                  </div>
+                  <div className="bg-amber-50 rounded-xl p-2 border border-amber-200">
+                    <span className="text-[10px] font-bold text-amber-800 block">المتبقي</span>
+                    <span className="text-lg font-black text-amber-700 tabular-nums">0</span>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {/* Circular Picker + Metadata */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-[#F4F8FC] border border-[#DCE7F3] rounded-2xl p-3">
+                  <div className="flex-1 min-w-0">
+                    <label className="block text-[10px] font-black text-[#5C7085] mb-1">
+                      اختر التعميم أو الملاحظة:
+                    </label>
+                    <select
+                      value={selectedCircularStatId === 'latest' ? selectedCircularObj.id : selectedCircularStatId}
+                      onChange={(e) => {
+                        setSelectedCircularStatId(e.target.value);
+                        setExpandedCircularDetails(false);
+                      }}
+                      className="w-full px-3 py-2 rounded-xl border border-[#C6DCF2] bg-white text-xs font-black text-[#1A3A5F] focus:outline-none focus:border-[#1F5AAA] cursor-pointer"
+                    >
+                      {displayedCircularStatsList.map((anc) => {
+                        const targetLbl =
+                          anc.target === 'teachers'
+                            ? 'للمعلمين'
+                            : anc.target === 'students'
+                            ? 'للطلاب'
+                            : 'للجميع';
+                        return (
+                          <option key={anc.id} value={anc.id}>
+                            {anc.title} — ({targetLbl} · {formatAnnouncementTargetGradesAr(anc.targetGrades)})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0 pt-1 sm:pt-4">
+                    <span className="px-2.5 py-1 rounded-full bg-white border border-[#C6DCF2] text-[11px] font-black text-[#1F5AAA]">
+                      {selectedCircularObj.target === 'teachers'
+                        ? 'للمعلمين'
+                        : selectedCircularObj.target === 'students'
+                        ? 'للطلاب'
+                        : 'للجميع'}
+                    </span>
+                    <span className="px-2.5 py-1 rounded-full bg-white border border-[#DCE7F3] text-[11px] font-bold text-[#1A3A5F]">
+                      {formatAnnouncementTargetGradesAr(selectedCircularObj.targetGrades)}
+                    </span>
+                    <span
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-black border ${
+                        selectedCircularStats.readCount > 0
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : 'bg-amber-50 text-amber-700 border-amber-200'
+                      }`}
+                    >
+                      {selectedCircularObj.createdAt}
+                    </span>
+                  </div>
+                </div>
+
+                {/* 3 Counter Boxes: Total Target | Read | Remaining */}
+                <div className="grid grid-cols-3 gap-2.5 text-center">
+                  <div className="rounded-2xl bg-[#F4F8FC] border border-[#DCE7F3] p-3">
+                    <span className="text-[11px] font-bold text-[#5C7085] block">
+                      إجمالي المستهدفين
+                    </span>
+                    <span className="text-2xl sm:text-3xl font-black text-[#1A3A5F] tabular-nums mt-0.5 block">
+                      {selectedCircularStats.totalTargets}
+                    </span>
+                  </div>
+
+                  <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-3">
+                    <span className="text-[11px] font-bold text-emerald-800 block">
+                      الذين قرؤوا
+                    </span>
+                    <span className="text-2xl sm:text-3xl font-black text-emerald-700 tabular-nums mt-0.5 block">
+                      {selectedCircularStats.readCount}
+                    </span>
+                  </div>
+
+                  <div
+                    className={`rounded-2xl border p-3 ${
+                      selectedCircularStats.remainingCount > 0
+                        ? 'bg-amber-50 border-amber-200'
+                        : 'bg-emerald-50/60 border-emerald-200'
+                    }`}
+                  >
+                    <span
+                      className={`text-[11px] font-bold block ${
+                        selectedCircularStats.remainingCount > 0
+                          ? 'text-amber-900'
+                          : 'text-emerald-800'
+                      }`}
+                    >
+                      المتبقي
+                    </span>
+                    <span
+                      className={`text-2xl sm:text-3xl font-black tabular-nums mt-0.5 block ${
+                        selectedCircularStats.remainingCount > 0
+                          ? 'text-amber-700'
+                          : 'text-emerald-700'
+                      }`}
+                    >
+                      {selectedCircularStats.remainingCount}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Read Completion Progress Bar */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] font-bold">
+                    <span className="text-[#1A3A5F]">نسبة إتمام القراءة</span>
+                    <span className="text-[#1F5AAA] font-black tabular-nums">
+                      {selectedCircularStats.readPercent}%
+                    </span>
+                  </div>
+                  <div className="h-3 rounded-full bg-[#EDF2F8] overflow-hidden border border-[#DCE7F3]">
+                    <div
+                      className="h-full rounded-full transition-all duration-500"
+                      style={{
+                        width: `${selectedCircularStats.readPercent}%`,
+                        background: 'linear-gradient(to left, #10B981, #1F5AAA)',
+                      }}
+                    />
+                  </div>
+                </div>
+
+                {/* Expandable Detailed Names List (Who Read vs Remaining) */}
+                <div className="pt-1 flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[11px] font-semibold text-[#5C7085] line-clamp-1">
+                    {selectedCircularObj.content}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedCircularDetails((prev) => !prev)}
+                    className="px-3 py-1.5 rounded-xl bg-[#EEF5FC] hover:bg-[#DCEAF9] text-[#1F5AAA] border border-[#C6DCF2] text-[11px] font-black inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>
+                      {expandedCircularDetails ? 'إخفاء الأسماء' : 'تفاصيل من قرأ والمتبقي'}
+                    </span>
+                  </button>
+                </div>
+
+                {expandedCircularDetails && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-[#DCE7F3]">
+                    {/* Who Read List */}
+                    <div className="rounded-2xl bg-emerald-50/50 border border-emerald-200 p-3 space-y-2">
+                      <div className="flex items-center justify-between text-xs font-black text-emerald-900">
+                        <span className="flex items-center gap-1.5">
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                          <span>الذين قرؤوا التعميم</span>
+                        </span>
+                        <span className="tabular-nums">{selectedCircularStats.readCount}</span>
+                      </div>
+                      {selectedCircularStats.readRecipients.length === 0 ? (
+                        <p className="text-[11px] text-emerald-800/80 font-semibold py-2 text-center">
+                          لم يقم أحد بتأكيد القراءة بعد.
+                        </p>
+                      ) : (
+                        <div className="max-h-48 overflow-y-auto space-y-1.5 pr-0.5">
+                          {selectedCircularStats.readRecipients.map((r, idx) => (
+                            <div
+                              key={`cir-read-${r.code}-${idx}`}
+                              className="bg-white rounded-xl px-2.5 py-2 border border-emerald-200/80 flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-black text-[#1A3A5F] block truncate">
+                                  {r.name}
+                                </span>
+                                <span className="text-[10px] font-semibold text-[#5C7085]">
+                                  {r.roleAr} · {r.gradeLabel}
+                                </span>
+                              </div>
+                              <span className="text-[10px] font-bold text-emerald-700 whitespace-nowrap shrink-0">
+                                {r.readAt ? formatArabicDateTime(r.readAt) : 'تمت القراءة'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Remaining List */}
+                    <div className="rounded-2xl bg-amber-50/50 border border-amber-200 p-3 space-y-2">
+                      <div className="flex items-center justify-between text-xs font-black text-amber-900">
+                        <span className="flex items-center gap-1.5">
+                          <Clock className="w-4 h-4 text-amber-600" />
+                          <span>المتبقي (لم يقرؤوا بعد)</span>
+                        </span>
+                        <span className="tabular-nums">{selectedCircularStats.remainingCount}</span>
+                      </div>
+                      {selectedCircularStats.remainingRecipients.length === 0 ? (
+                        <p className="text-[11px] text-emerald-700 font-bold py-2 text-center">
+                          ✅ قرأ جميع المستهدفين هذا التعميم.
+                        </p>
+                      ) : (
+                        <div className="max-h-48 overflow-y-auto space-y-1.5 pr-0.5">
+                          {selectedCircularStats.remainingRecipients.map((r, idx) => (
+                            <div
+                              key={`cir-rem-${r.code}-${idx}`}
+                              className="bg-white rounded-xl px-2.5 py-2 border border-amber-200/80 flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-black text-[#1A3A5F] block truncate">
+                                  {r.name}
+                                </span>
+                                <span className="text-[10px] font-semibold text-[#5C7085]">
+                                  {r.roleAr} · {r.gradeLabel}
+                                </span>
+                              </div>
+                              <span className="text-[10px] font-bold text-amber-700 whitespace-nowrap shrink-0">
+                                بانتظار القراءة
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
 
           {/* منحنى التفاعل (Pure White Card) */}
           <section className="space-y-2.5 bg-white rounded-2xl border border-[#DCE7F3] p-4 sm:p-5 shadow-sm">
@@ -1310,6 +1964,132 @@ export const PrincipalStatsTab: React.FC<PrincipalStatsTabProps> = ({
               ? existingArchivedReport.subjectBreakdown
               : sortedSubjects
           )}
+
+          {/* إدارة صلاحية تعديل الشهور المغلقة (صلاحية المدير) */}
+          <section className="space-y-3 bg-white rounded-2xl border border-[#DCE7F3] p-4 sm:p-5 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-10 h-10 rounded-2xl bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2] flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-sm sm:text-base font-black text-[#1A3A5F] truncate">
+                    صلاحية تعديل الشهور المغلقة (صلاحية المدير)
+                  </h2>
+                  <p className="text-[11px] text-[#5C7085] font-semibold">
+                    تظل السجلات الشهرية المؤرشفة مغلقة ضد التعديل إلا عند فتحها مؤقتاً بصلاحية مدير المدرسة
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setClosedMonthsScope('grade')}
+                  className={`px-2.5 py-1 rounded-xl text-[11px] font-black transition cursor-pointer border ${
+                    closedMonthsScope === 'grade'
+                      ? 'bg-[#1F5AAA] text-white border-[#194B91]'
+                      : 'bg-[#F4F8FC] text-[#1A3A5F] border-[#DCE7F3] hover:bg-[#EEF5FC]'
+                  }`}
+                >
+                  {getGradeLabelAr(selectedGradeCode)} ({allClosedMonthsList.filter((i) => i.grade === targetGradeNorm).length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setClosedMonthsScope('all')}
+                  className={`px-2.5 py-1 rounded-xl text-[11px] font-black transition cursor-pointer border ${
+                    closedMonthsScope === 'all'
+                      ? 'bg-[#1F5AAA] text-white border-[#194B91]'
+                      : 'bg-[#F4F8FC] text-[#1A3A5F] border-[#DCE7F3] hover:bg-[#EEF5FC]'
+                  }`}
+                >
+                  جميع الصفوف ({allClosedMonthsList.length})
+                </button>
+              </div>
+            </div>
+
+            {displayedClosedMonths.length === 0 ? (
+              <div className="rounded-2xl bg-[#F4F8FC] border border-[#DCE7F3] p-5 text-center text-xs font-bold text-[#5C7085]">
+                لا توجد دفاتر درجات شهرية مغلقة ومؤرشفة حالياً في هذا النطاق.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {displayedClosedMonths.map((item) => {
+                  const isBusy = togglingLockId === item.sgDocId;
+                  return (
+                    <div
+                      key={item.sgDocId}
+                      className={`rounded-2xl border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition ${
+                        item.principalUnlockedEdit
+                          ? 'bg-emerald-50/50 border-emerald-200'
+                          : 'bg-[#F8FAFD] border-[#DCE7F3]'
+                      }`}
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs sm:text-sm font-black text-[#1A3A5F]">
+                            {item.subject} — {item.month} {item.year}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-lg bg-white border border-[#DCE7F3] text-[10px] font-bold text-[#1F5AAA]">
+                            {getGradeLabelAr(item.grade)}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-lg text-[10px] font-black inline-flex items-center gap-1 border ${
+                              item.principalUnlockedEdit
+                                ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                : 'bg-amber-100 text-amber-900 border-amber-300'
+                            }`}
+                          >
+                            {item.principalUnlockedEdit ? (
+                              <>
+                                <Unlock className="w-3 h-3" />
+                                <span>مفتوح للتعديل بصلاحية المدير</span>
+                              </>
+                            ) : (
+                              <>
+                                <Lock className="w-3 h-3" />
+                                <span>شهر مغلق (محمي)</span>
+                              </>
+                            )}
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-semibold text-[#5C7085]">
+                          المعلم: {item.teacherName}
+                          {item.archivedAt ? ` · تاريخ الأرشفة: ${item.archivedAt}` : ''}
+                          {item.principalUnlockedEdit && item.unlockedBy
+                            ? ` · فُتح بواسطة: ${item.unlockedBy}`
+                            : ''}
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleToggleClosedMonthEdit(item)}
+                        className={`px-3.5 py-2 rounded-xl text-xs font-black inline-flex items-center justify-center gap-1.5 transition cursor-pointer shrink-0 border ${
+                          item.principalUnlockedEdit
+                            ? 'bg-amber-600 hover:bg-amber-700 text-white border-amber-700'
+                            : 'bg-[#1F5AAA] hover:bg-[#194B91] text-white border-[#194B91]'
+                        } ${isBusy ? 'opacity-60 cursor-wait' : ''}`}
+                      >
+                        {item.principalUnlockedEdit ? (
+                          <>
+                            <Lock className="w-3.5 h-3.5 shrink-0" />
+                            <span>{isBusy ? 'جاري التحديث...' : 'إعادة إغلاق الشهر'}</span>
+                          </>
+                        ) : (
+                          <>
+                            <Unlock className="w-3.5 h-3.5 shrink-0" />
+                            <span>{isBusy ? 'جاري الفتح...' : 'منح صلاحية التعديل للمعلم'}</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
         </div>
       )}
 

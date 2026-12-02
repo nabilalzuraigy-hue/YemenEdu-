@@ -3,6 +3,10 @@ declare module 'mammoth/mammoth.browser' {
     value: string;
     messages: Array<{ type: string; message: string }>;
   }>;
+  export function extractRawText(input: { arrayBuffer: ArrayBuffer }): Promise<{
+    value: string;
+    messages: Array<{ type: string; message: string }>;
+  }>;
 }
 
 declare module 'pdfjs-dist/build/pdf.worker.min.mjs?url' {

@@ -26,6 +26,7 @@ import {
   HomeworkSubmission,
   GradeRecord,
   MonthlyGradebookRecord,
+  MonthlySubjectGradesDoc,
   MonthlyHomeworkArchiveBatch,
   SchoolActivityArchiveBatch,
   SupervisorActivity,
@@ -44,6 +45,9 @@ import {
   isSchoolActivityArchivedForDay,
   getSchoolActivityDayKey,
   getSchoolActivityTimestamp,
+  ACADEMIC_YEAR_FULL_AR,
+  isCircularReadByUser,
+  isCircularArchivedByRecipients,
 } from '../services/appData';
 import { StudentArchiveSection } from './UnifiedSidebar';
 import { formatArabicSchoolName, getSchoolPrincipalName, isGenericPrincipalSender, isSimulationAnnouncement } from '../utils/schoolDisplay';
@@ -53,6 +57,12 @@ import {
   getAcademicMonthFromTimestamp,
   resolveRecordTimestamp,
 } from './StudentSubjectGradeTables';
+import {
+  calculateTermOutcome,
+  computeStudentSubjectMonthSummary,
+  formatScoreNumber,
+  resolveTermDefinitionForMonth,
+} from '../utils/gradingEngine';
 
 interface StudentArchiveModalProps {
   isOpen: boolean;
@@ -60,13 +70,16 @@ interface StudentArchiveModalProps {
   section: StudentArchiveSection | null;
   session: UserSession;
   questions: Question[];
+  allQuestions?: Question[];
   archivedHomeworkBatches?: MonthlyHomeworkArchiveBatch[];
   archivedSchoolActivityBatches?: SchoolActivityArchiveBatch[];
   approvedSchoolActivities?: SupervisorActivity[];
   submissions: HomeworkSubmission[];
   studentGrades: GradeRecord[];
   archivedGradebooks: MonthlyGradebookRecord[];
+  subjectGradeDocs?: MonthlySubjectGradesDoc[];
   announcements: Announcement[];
+  seenAnnouncementIds?: Set<string>;
   recommendations: TeacherRecommendation[];
 }
 
@@ -75,13 +88,17 @@ export const StudentArchiveModal: React.FC<StudentArchiveModalProps> = ({
   onClose,
   section,
   session,
+  questions,
+  allQuestions,
   archivedHomeworkBatches = [],
   archivedSchoolActivityBatches = [],
   approvedSchoolActivities = [],
   submissions,
   studentGrades,
   archivedGradebooks,
+  subjectGradeDocs = [],
   announcements,
+  seenAnnouncementIds,
   recommendations,
 }) => {
   const [openedMonthFolder, setOpenedMonthFolder] = useState<string | null>(null);
@@ -224,6 +241,12 @@ export const StudentArchiveModal: React.FC<StudentArchiveModalProps> = ({
     if (section === 'monthly_circulars') {
       return announcements
         .filter((a) => !isSimulationAnnouncement(a))
+        .filter(
+          (a) =>
+            isCircularReadByUser(a, session.code) ||
+            Boolean(a.id && seenAnnouncementIds?.has(String(a.id))) ||
+            isCircularArchivedByRecipients(a)
+        )
         .filter((a) => resolveAnnouncementMonth(a) === monthName).length;
     }
     if (section === 'monthly_recommendations') {
@@ -273,7 +296,7 @@ export const StudentArchiveModal: React.FC<StudentArchiveModalProps> = ({
                 {sectionMeta.title}
               </h3>
               <p className="text-[11px] sm:text-xs text-white/85 font-medium truncate">
-                {sectionMeta.subtitle} • {formatArabicSchoolName(session.schoolName, session.schoolId)}
+                {sectionMeta.subtitle} • {getGradeLabelAr(session.grade || session.class || '8')} • {formatArabicSchoolName(session.schoolName, session.schoolId)} • {ACADEMIC_YEAR_FULL_AR}
               </p>
             </div>
           </div>
@@ -301,6 +324,9 @@ export const StudentArchiveModal: React.FC<StudentArchiveModalProps> = ({
                   الشهر الحالي
                 </span>
               )}
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-white text-[#1A3A5F] border border-[#DCE7F3]">
+                {ACADEMIC_YEAR_FULL_AR}
+              </span>
             </div>
             <button
               type="button"
@@ -328,9 +354,14 @@ export const StudentArchiveModal: React.FC<StudentArchiveModalProps> = ({
                     اختر مجلد الشهر لفتح محتوياته:
                   </span>
                 </div>
-                <span className="text-[11px] font-bold text-[#5C7085]">
-                  {ACADEMIC_MONTHS.length} مجلدات شهرية
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2] text-[10px] font-black">
+                    {ACADEMIC_YEAR_FULL_AR}
+                  </span>
+                  <span className="text-[11px] font-bold text-[#5C7085]">
+                    {ACADEMIC_MONTHS.length} مجلدات شهرية
+                  </span>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4 pt-1">
@@ -676,10 +707,13 @@ export const StudentArchiveModal: React.FC<StudentArchiveModalProps> = ({
 
           {/* OPENED FOLDER CONTENT: SECTION 2 - ارشيف درجاتي الشهري (جدول كشف الدرجات جميع المواد) */}
           {openedMonthFolder && section === 'monthly_grades' && (() => {
+            const effectiveQuestions = allQuestions && allQuestions.length > 0 ? allQuestions : questions;
+            const studentGrade = session.grade || session.class || '8';
             const monthGrades = studentGrades.filter((g) => resolveItemMonth(g) === openedMonthFolder);
             const monthSubmissions = submissions.filter((s) => resolveItemMonth(s) === openedMonthFolder);
             const matchArchives = archivedGradebooks.filter((a) => a.month === openedMonthFolder);
             const normalizedStudentCode = (session.code || '').trim().toLowerCase();
+            const termDef = resolveTermDefinitionForMonth(openedMonthFolder);
 
             const monthSubjectOptions = Array.from(
               new Set<string>([
@@ -687,37 +721,49 @@ export const StudentArchiveModal: React.FC<StudentArchiveModalProps> = ({
                 ...monthGrades.map((g) => canonicalSubjectName(g.subjectName || g.subject)).filter(Boolean),
                 ...monthSubmissions.map((s) => canonicalSubjectName(s.subject)).filter(Boolean),
                 ...matchArchives.map((a) => canonicalSubjectName(a.subject)).filter(Boolean),
+                ...subjectGradeDocs.map((d) => canonicalSubjectName(d.subject)).filter(Boolean),
               ])
             );
 
             const monthSubjectCards = monthSubjectOptions.map((subjName) => {
-              const subjGrades = monthGrades.filter(
-                (g) => canonicalSubjectName(g.subjectName || g.subject) === subjName
+              const summary = computeStudentSubjectMonthSummary({
+                studentCode: session.code,
+                schoolId: session.schoolId || '',
+                grade: studentGrade,
+                subject: subjName,
+                month: openedMonthFolder,
+                allQuestions: effectiveQuestions,
+                allGrades: studentGrades,
+                allSubmissions: submissions,
+                archivedGradebooks,
+                subjectGradeDocs,
+              });
+              const termMonths = termDef.months.map((mName) =>
+                computeStudentSubjectMonthSummary({
+                  studentCode: session.code,
+                  schoolId: session.schoolId || '',
+                  grade: studentGrade,
+                  subject: subjName,
+                  month: mName,
+                  allQuestions: effectiveQuestions,
+                  allGrades: studentGrades,
+                  allSubmissions: submissions,
+                  archivedGradebooks,
+                  subjectGradeDocs,
+                })
               );
-              const subjSubs = monthSubmissions.filter(
-                (s) => canonicalSubjectName(s.subject) === subjName
-              );
-              const arcForSubj = matchArchives.find(
-                (a) => canonicalSubjectName(a.subject) === subjName
-              );
-              const arcEntry = arcForSubj?.roster?.find(
-                (r) => (r.code || '').trim().toLowerCase() === normalizedStudentCode
-              );
-              const earned =
-                subjGrades.length > 0
-                  ? subjGrades.reduce((sum, g) => sum + (Number(g.score ?? g.obtained) || 0), 0)
-                  : Number(arcEntry?.totalEarned || 0);
-              const max =
-                subjGrades.length > 0
-                  ? subjGrades.reduce((sum, g) => sum + (Number(g.maxScore || g.total) || 5), 0)
-                  : Number(arcEntry?.totalPossible || 0);
-              const count = Math.max(subjGrades.length, subjSubs.length, Number(arcEntry?.submissionsCount || 0));
-              return { name: subjName, count, earned, max };
+              const termOutcome = calculateTermOutcome(termMonths);
+              const hasData =
+                summary.homeworkGivenCount > 0 ||
+                summary.oralScore !== null ||
+                summary.writtenScore !== null ||
+                summary.behaviorScore !== null;
+              return { name: subjName, summary, termOutcome, hasData };
             });
 
             return (
               <div className="space-y-4">
-                {/* All Subjects Summary Cards (تظهر جميع المواد السبع وأي مادة إضافية) */}
+                {/* All Subjects Summary Cards */}
                 <div className="bg-white rounded-2xl p-3.5 sm:p-4 border border-[#DCE7F3] shadow-2xs space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-black text-[#1A3A5F] flex items-center gap-1.5">
@@ -755,16 +801,19 @@ export const StudentArchiveModal: React.FC<StudentArchiveModalProps> = ({
                               className={`text-[10px] font-mono font-black px-1.5 py-0.5 rounded-md shrink-0 ${
                                 isSelected
                                   ? 'bg-white text-[#1F5AAA]'
-                                  : item.count > 0 || item.max > 0
+                                  : item.hasData
                                   ? 'bg-emerald-600 text-white'
                                   : 'bg-slate-200 text-slate-700'
                               }`}
                             >
-                              {item.max > 0 ? `${item.earned}/${item.max}` : '0'}
+                              {formatScoreNumber(item.summary.monthTotal)} / 100
                             </span>
                           </div>
                           <p className={`text-[10px] ${isSelected ? 'text-[#DCE7F3] font-bold' : 'text-[#5C7085] font-semibold'}`}>
-                            {item.count > 0 ? `${item.count} تقييم / تسليم` : 'لا توجد درجات بعد'}
+                            واجب: {item.summary.homeworkCorrectCount}/{item.summary.homeworkGivenCount} ({formatScoreNumber(item.summary.homeworkScore)}/20)
+                          </p>
+                          <p className={`text-[10px] font-black ${isSelected ? 'text-white' : item.termOutcome.isComplete ? 'text-emerald-700' : 'text-amber-700'}`}>
+                            {termDef.outcomeLabel}: {item.termOutcome.displayText}
                           </p>
                         </button>
                       );
@@ -790,15 +839,19 @@ export const StudentArchiveModal: React.FC<StudentArchiveModalProps> = ({
                   ))}
                 </div>
 
-                {/* Same Subject Gradebook Tables as "درجاتي" Tab — always showing all subjects */}
+                {/* Same 3-Month Subject Gradebook Tables as "درجاتي" Tab */}
                 <StudentSubjectGradeTables
-                  grades={monthGrades}
-                  submissions={monthSubmissions}
+                  grades={studentGrades}
+                  submissions={submissions}
+                  allQuestions={effectiveQuestions}
                   subjectOptions={monthSubjectOptions}
                   selectedSubject={selectedGradeSubject}
                   monthLabel={openedMonthFolder}
+                  schoolId={session.schoolId || ''}
+                  studentGrade={studentGrade}
                   showAllSubjects={true}
-                  archivedGradebooks={matchArchives}
+                  archivedGradebooks={archivedGradebooks}
+                  subjectGradeDocs={subjectGradeDocs}
                   studentCode={session.code}
                   emptyTitle={`لا توجد درجات مرصودة في مجلد شهر (${openedMonthFolder})`}
                   emptySubtitle="ستظهر جداول كشف الدرجات لكل مادة داخل هذا المجلد فور رصد التقييمات والتسليمات."
@@ -814,6 +867,18 @@ export const StudentArchiveModal: React.FC<StudentArchiveModalProps> = ({
                   if (selectedGradeSubject !== 'الكل' && arcSubj !== canonicalSubjectName(selectedGradeSubject)) {
                     return null;
                   }
+                  const arcSummary = computeStudentSubjectMonthSummary({
+                    studentCode: session.code,
+                    schoolId: session.schoolId || '',
+                    grade: studentGrade,
+                    subject: arcSubj || arc.subject,
+                    month: openedMonthFolder,
+                    allQuestions: effectiveQuestions,
+                    allGrades: studentGrades,
+                    allSubmissions: submissions,
+                    archivedGradebooks,
+                    subjectGradeDocs,
+                  });
                   return (
                     <div
                       key={arc.id}
@@ -827,23 +892,38 @@ export const StudentArchiveModal: React.FC<StudentArchiveModalProps> = ({
                           {studentInArchive.rating}
                         </span>
                       </div>
-                      <div className="grid grid-cols-3 gap-2.5 text-center text-xs">
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-center text-xs">
                         <div className="p-2.5 bg-white rounded-xl border border-emerald-100">
-                          <span className="text-gray-500 block text-[11px]">الدرجة المحصلة</span>
-                          <span className="text-sm sm:text-base font-black text-[#1E5AA8]">
-                            {studentInArchive.totalEarned} / {studentInArchive.totalPossible}
+                          <span className="text-gray-500 block text-[11px]">الواجب (/20)</span>
+                          <span className="text-sm font-black text-[#1E5AA8] font-mono">
+                            {formatScoreNumber(arcSummary.homeworkScore)} / 20
+                          </span>
+                          <span className="text-[10px] text-gray-500 block">
+                            ({arcSummary.homeworkCorrectCount}/{arcSummary.homeworkGivenCount})
                           </span>
                         </div>
                         <div className="p-2.5 bg-white rounded-xl border border-emerald-100">
-                          <span className="text-gray-500 block text-[11px]">النسبة المئوية</span>
-                          <span className="text-sm sm:text-base font-black text-emerald-700">
-                            {studentInArchive.percentage}%
+                          <span className="text-gray-500 block text-[11px]">الشفهي (/20)</span>
+                          <span className="text-sm font-black text-[#1A3A5F] font-mono">
+                            {arcSummary.oralScore !== null ? `${formatScoreNumber(arcSummary.oralScore)} / 20` : '—'}
                           </span>
                         </div>
                         <div className="p-2.5 bg-white rounded-xl border border-emerald-100">
-                          <span className="text-gray-500 block text-[11px]">التسليمات</span>
-                          <span className="text-sm sm:text-base font-black text-indigo-700">
-                            {studentInArchive.submissionsCount}
+                          <span className="text-gray-500 block text-[11px]">التحريري (/40)</span>
+                          <span className="text-sm font-black text-[#1A3A5F] font-mono">
+                            {arcSummary.writtenScore !== null ? `${formatScoreNumber(arcSummary.writtenScore)} / 40` : '—'}
+                          </span>
+                        </div>
+                        <div className="p-2.5 bg-white rounded-xl border border-emerald-100">
+                          <span className="text-gray-500 block text-[11px]">السلوك (/20)</span>
+                          <span className="text-sm font-black text-[#1A3A5F] font-mono">
+                            {arcSummary.behaviorScore !== null ? `${formatScoreNumber(arcSummary.behaviorScore)} / 20` : '—'}
+                          </span>
+                        </div>
+                        <div className="p-2.5 bg-white rounded-xl border border-emerald-200">
+                          <span className="text-gray-500 block text-[11px]">مجموع الشهر</span>
+                          <span className="text-sm sm:text-base font-black text-emerald-700 font-mono">
+                            {formatScoreNumber(arcSummary.monthTotal)} / 100
                           </span>
                         </div>
                       </div>
@@ -854,54 +934,144 @@ export const StudentArchiveModal: React.FC<StudentArchiveModalProps> = ({
             );
           })()}
 
-          {/* OPENED FOLDER CONTENT: SECTION 3 - ارشيف التعاميم الإدارية الشهري */}
+          {/* OPENED FOLDER CONTENT: SECTION 3 - ارشيف التعاميم الإدارية الشهري (مطوي بالتاريخ واليوم) */}
           {openedMonthFolder && section === 'monthly_circulars' && (() => {
             const cleanAnnouncements = announcements
               .filter((a) => !isSimulationAnnouncement(a))
+              .filter(
+                (a) =>
+                  isCircularReadByUser(a, session.code) ||
+                  Boolean(a.id && seenAnnouncementIds?.has(String(a.id))) ||
+                  isCircularArchivedByRecipients(a)
+              )
               .filter((a) => resolveAnnouncementMonth(a) === openedMonthFolder);
+
+            const dayMap = new Map<string, Announcement[]>();
+            cleanAnnouncements.forEach((anc) => {
+              const ts = anc.archivedAt || anc.lastReadAt || getQuestionTimestamp(anc) || Date.now();
+              const dKey = formatDayKeyFromTimestamp(ts);
+              const list = dayMap.get(dKey) || [];
+              list.push(anc);
+              dayMap.set(dKey, list);
+            });
+            const dayGroups = Array.from(dayMap.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+
             return (
               <div className="space-y-3">
-                <div className="p-3 bg-amber-50/80 rounded-2xl border border-amber-200 flex items-center justify-between text-xs text-amber-900">
-                  <span className="font-bold">تعاميم وتوجيهات إدارة المدرسة لشهر ({openedMonthFolder}):</span>
-                  <span className="font-mono font-bold text-amber-800">{cleanAnnouncements.length} تعميم</span>
+                <div className="p-3 bg-amber-50/80 rounded-2xl border border-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+                  <div>
+                    <span className="font-bold block">تعاميم وتوجيهات إدارة المدرسة لشهر ({openedMonthFolder}) — {ACADEMIC_YEAR_FULL_AR}:</span>
+                    <span className="text-[11px] font-semibold text-amber-800/80">
+                      مرتبة ومطوية حسب التاريخ واليوم بعد تأكيد قراءتها — اضغط على اليوم لفتح التعاميم
+                    </span>
+                  </div>
+                  <span className="font-mono font-bold text-amber-800 bg-white px-2.5 py-1 rounded-xl border border-amber-200">{cleanAnnouncements.length} تعميم</span>
                 </div>
 
-                {cleanAnnouncements.length === 0 ? (
+                {dayGroups.length === 0 ? (
                   <div className="p-8 text-center text-gray-500 bg-white rounded-2xl border border-gray-200 text-xs">
-                    لا توجد تعاميم إدارية في مجلد شهر ({openedMonthFolder}).
+                    لا توجد تعاميم مقروءة ومؤرشفة في مجلد شهر ({openedMonthFolder}) بعد.
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    {cleanAnnouncements.map((anc, idx) => {
-                      const displaySender =
-                        anc.senderName && !isGenericPrincipalSender(anc.senderName)
-                          ? anc.senderName
-                          : getSchoolPrincipalName(anc.schoolId || session.schoolId, session.schoolName);
+                    {dayGroups.map(([dayKey, dayItems]) => {
+                      const accordionKey = `stu_cir_${dayKey}`;
+                      const isExpanded = Boolean(expandedHwDayKeys[accordionKey]);
+                      const sortedDayItems = [...dayItems].sort(
+                        (a, b) =>
+                          (b.archivedAt || b.lastReadAt || getQuestionTimestamp(b) || 0) -
+                          (a.archivedAt || a.lastReadAt || getQuestionTimestamp(a) || 0)
+                      );
+
                       return (
                         <div
-                          key={anc.id ? `arc-anc-${anc.id}-${idx}` : `arc-anc-idx-${idx}`}
-                          className="p-4 rounded-2xl bg-white border border-gray-200 shadow-2xs"
+                          key={accordionKey}
+                          className="rounded-2xl border border-[#DCE7F3] bg-white overflow-hidden shadow-2xs"
                         >
-                          <div className="flex items-center justify-between flex-wrap gap-1.5 mb-2">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-xs font-bold text-[#1A3A5F] flex items-center gap-1.5">
-                                <Megaphone className="w-3.5 h-3.5 text-amber-600" />
-                                <span>{anc.title}</span>
-                              </span>
-                              <span className="text-[10px] font-black px-2 py-0.5 rounded-md bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2]">
-                                {formatAnnouncementTargetGradesAr(anc.targetGrades)}
+                          <button
+                            type="button"
+                            aria-expanded={isExpanded}
+                            onClick={() =>
+                              setExpandedHwDayKeys((prev) => ({
+                                ...prev,
+                                [accordionKey]: !prev[accordionKey],
+                              }))
+                            }
+                            className={`w-full px-4 py-3 flex items-center justify-between gap-2 text-right transition-colors cursor-pointer ${
+                              isExpanded
+                                ? 'bg-[#EEF5FC] border-b border-[#C6DCF2]'
+                                : 'bg-white hover:bg-[#F4F8FC]'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              {isExpanded ? (
+                                <FolderOpen className="w-4 h-4 text-amber-600 shrink-0" />
+                              ) : (
+                                <Folder className="w-4 h-4 text-amber-500 fill-amber-200/60 shrink-0" />
+                              )}
+                              <span className="text-xs sm:text-sm font-black text-[#1A3A5F] truncate">
+                                {formatArabicDayLabel(dayKey)}
                               </span>
                             </div>
-                            <span className="text-[10px] text-gray-400 font-mono">
-                              {anc.createdAt}
-                            </span>
-                          </div>
-                          <p className="text-xs text-gray-700 leading-relaxed font-normal whitespace-pre-wrap">
-                            {anc.content}
-                          </p>
-                          <div className="mt-2 pt-2 border-t border-gray-100 flex items-center justify-between text-[10px] text-gray-500">
-                            <span>المرسل: {displaySender}</span>
-                            <span className="text-[#1E5AA8] font-bold">رسمي ومعتمد</span>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-[11px] font-black text-[#1F5AAA] tabular-nums">
+                                {sortedDayItems.length} تعميم
+                              </span>
+                              <ChevronDown
+                                className={`w-4 h-4 text-[#1F5AAA] transition-transform duration-300 ${
+                                  isExpanded ? 'rotate-180' : ''
+                                }`}
+                              />
+                            </div>
+                          </button>
+
+                          <div
+                            className={`grid transition-[grid-template-rows,opacity] duration-300 ${
+                              isExpanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+                            }`}
+                          >
+                            <div className="overflow-hidden">
+                              <div className="p-3 sm:p-4 bg-[#F8FAFD] space-y-3">
+                                {sortedDayItems.map((anc, idx) => {
+                                  const displaySender =
+                                    anc.senderName && !isGenericPrincipalSender(anc.senderName)
+                                      ? anc.senderName
+                                      : getSchoolPrincipalName(anc.schoolId || session.schoolId, session.schoolName);
+                                  return (
+                                    <div
+                                      key={anc.id ? `arc-anc-${anc.id}-${idx}` : `arc-anc-idx-${idx}`}
+                                      className="p-4 rounded-2xl bg-white border border-gray-200 shadow-2xs"
+                                    >
+                                      <div className="flex items-center justify-between flex-wrap gap-1.5 mb-2">
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span className="text-xs font-bold text-[#1A3A5F] flex items-center gap-1.5">
+                                            <Megaphone className="w-3.5 h-3.5 text-amber-600" />
+                                            <span>{anc.title}</span>
+                                          </span>
+                                          <span className="text-[10px] font-black px-2 py-0.5 rounded-md bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2]">
+                                            {formatAnnouncementTargetGradesAr(anc.targetGrades)}
+                                          </span>
+                                        </div>
+                                        <span className="text-[10px] text-gray-400 font-mono">
+                                          {anc.createdAt}
+                                        </span>
+                                      </div>
+                                      <p className="text-xs text-gray-700 leading-relaxed font-normal whitespace-pre-wrap">
+                                        {anc.content}
+                                      </p>
+                                      <div className="mt-2 pt-2 border-t border-gray-100 flex items-center justify-between text-[10px] text-gray-500">
+                                        <span>المرسل: {displaySender}</span>
+                                        <span className="text-emerald-700 font-bold flex items-center gap-1">
+                                          <CheckCircle2 className="w-3 h-3" />
+                                          <span>تمت القراءة والأرشفة</span>
+                                        </span>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
                           </div>
                         </div>
                       );

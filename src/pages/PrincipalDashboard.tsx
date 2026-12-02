@@ -1,26 +1,34 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
-  Megaphone,
+  Archive,
   BarChart3,
-  Send,
-  Trash2,
-  GraduationCap,
-  Inbox,
-  School,
   Bell,
   CheckCheck,
+  ChevronLeft,
+  GraduationCap,
+  Inbox,
+  Megaphone,
+  School,
+  Send,
+  Trash2,
+  Users,
 } from 'lucide-react';
 import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { UserSession } from '../services/authService';
 import {
+  ACADEMIC_YEAR_FULL_AR,
   appDataService,
   Announcement,
   AppNotification,
   AttendanceRecord,
   ClassSchedule,
+  formatAnnouncementTargetGradesAr,
   HomeworkSubmission,
+  isCircularArchivedByRecipients,
+  normalizeGradeCode,
   Question,
+  STANDARD_GRADE_OPTIONS,
   SupervisorActivity,
 } from '../services/appData';
 import { PrincipalStatsTab } from '../components/PrincipalStatsTab';
@@ -37,11 +45,6 @@ import {
   isSimulationAnnouncement,
   cleanPersonName,
 } from '../utils/schoolDisplay';
-import {
-  formatAnnouncementTargetGradesAr,
-  normalizeGradeCode,
-} from '../services/appData';
-import { authService } from '../services/authService';
 
 type PrincipalViewType =
   | 'dashboard'
@@ -86,14 +89,20 @@ export const PrincipalDashboard: React.FC<PrincipalDashboardProps> = ({ session 
     students: [],
   });
 
-  // Form State for Announcement
-  const [newTitle, setNewTitle] = useState('');
-  const [newContent, setNewContent] = useState('');
-  const [newTarget, setNewTarget] = useState<'all' | 'teachers' | 'students'>('all');
-  const [selectedTargetGrades, setSelectedTargetGrades] = useState<string[]>([]); // empty = جميع الصفوف
-  const [showAll12Grades, setShowAll12Grades] = useState(false);
-  const [newPriority, setNewPriority] = useState<'عاجل' | 'هام' | 'عادي'>('عادي');
-  const [isPublishing, setIsPublishing] = useState(false);
+  // Section 1: Teacher Circulars Form State
+  const [teacherTitle, setTeacherTitle] = useState('');
+  const [teacherContent, setTeacherContent] = useState('');
+  const [teacherTargetGrades, setTeacherTargetGrades] = useState<string[]>([]); // empty = الكل
+  const [teacherPriority, setTeacherPriority] = useState<'عاجل' | 'هام' | 'عادي'>('عادي');
+  const [isPublishingTeacher, setIsPublishingTeacher] = useState(false);
+
+  // Section 2: Student Circulars Form State
+  const [studentTitle, setStudentTitle] = useState('');
+  const [studentContent, setStudentContent] = useState('');
+  const [studentTargetGrades, setStudentTargetGrades] = useState<string[]>([]); // empty = الجميع
+  const [studentPriority, setStudentPriority] = useState<'عاجل' | 'هام' | 'عادي'>('عادي');
+  const [isPublishingStudent, setIsPublishingStudent] = useState(false);
+
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   // Listen to toggle-sidebar event from Header
@@ -144,18 +153,28 @@ export const PrincipalDashboard: React.FC<PrincipalDashboardProps> = ({ session 
                   schoolId: data.schoolId || session.schoolId,
                   timestamp: typeof data.timestamp === 'number' ? data.timestamp : undefined,
                   createdAt: data.createdAtFormatted || 'الآن',
-                  readCount: 1,
+                  readCount: Array.isArray(data.readByCodes)
+                    ? data.readByCodes.length
+                    : typeof data.readCount === 'number'
+                    ? data.readCount
+                    : 0,
+                  readByCodes: Array.isArray(data.readByCodes) ? data.readByCodes : undefined,
+                  readReceipts: Array.isArray(data.readReceipts) ? data.readReceipts : undefined,
+                  firstReadAt: typeof data.firstReadAt === 'number' ? data.firstReadAt : undefined,
+                  lastReadAt: typeof data.lastReadAt === 'number' ? data.lastReadAt : undefined,
+                  isArchivedByRead: Boolean(data.isArchivedByRead),
+                  archivedAt: typeof data.archivedAt === 'number' ? data.archivedAt : undefined,
                 } as Announcement;
               })
               .filter((a) => !isSimulationAnnouncement(a));
 
-            // Deduplicate by ID and (title + content)
+            // Deduplicate by ID and (title + content + target)
             const seenIds = new Set<string>();
             const seenContent = new Set<string>();
             const deduplicated: Announcement[] = [];
 
             for (const anc of list) {
-              const contentKey = `${anc.title.trim()}_${anc.content.trim()}`;
+              const contentKey = `${anc.target}_${anc.title.trim()}_${anc.content.trim()}`;
               if (!seenIds.has(anc.id) && !seenContent.has(contentKey)) {
                 seenIds.add(anc.id);
                 seenContent.add(contentKey);
@@ -177,7 +196,9 @@ export const PrincipalDashboard: React.FC<PrincipalDashboardProps> = ({ session 
             }
 
             setAnnouncements(deduplicated);
-            setUnreadAnnouncementsCount(deduplicated.length);
+            setUnreadAnnouncementsCount(
+              deduplicated.filter((a) => !isCircularArchivedByRecipients(a)).length
+            );
           }
         },
         (err) => {
@@ -373,19 +394,25 @@ export const PrincipalDashboard: React.FC<PrincipalDashboardProps> = ({ session 
     };
   }, [session.schoolId, session.name]);
 
-  // Handle Publish Announcement (Strict deduplication & immediate button disable)
-  const handlePublish = async (e: React.FormEvent) => {
+  // Handle Publish Announcement for either Teachers or Students section
+  const handlePublishForAudience = async (
+    audience: 'teachers' | 'students',
+    e: React.FormEvent
+  ) => {
     e.preventDefault();
-    if (isPublishing) return;
+    const isTeachers = audience === 'teachers';
+    if (isTeachers ? isPublishingTeacher : isPublishingStudent) return;
 
-    const trimmedTitle = newTitle.trim();
-    const trimmedContent = newContent.trim();
+    const trimmedTitle = (isTeachers ? teacherTitle : studentTitle).trim();
+    const trimmedContent = (isTeachers ? teacherContent : studentContent).trim();
+    const pickedGrades = isTeachers ? teacherTargetGrades : studentTargetGrades;
+    const pickedPriority = isTeachers ? teacherPriority : studentPriority;
     if (!trimmedTitle || !trimmedContent) return;
 
-    const gradesToSave = selectedTargetGrades.length > 0 ? selectedTargetGrades : ['all'];
+    const gradesToSave = pickedGrades.length > 0 ? pickedGrades : ['all'];
     const gradesKey = [...gradesToSave].map((g) => normalizeGradeCode(g)).sort().join(',');
 
-    // Check if duplicate exists locally for the same target audience and same grades
+    // Prevent accidental duplicate for the same target audience and grades
     const duplicateExists = announcements.some((a) => {
       const aGrades =
         Array.isArray(a.targetGrades) && a.targetGrades.length > 0
@@ -394,7 +421,7 @@ export const PrincipalDashboard: React.FC<PrincipalDashboardProps> = ({ session 
       return (
         a.title.trim() === trimmedTitle &&
         a.content.trim() === trimmedContent &&
-        a.target === newTarget &&
+        a.target === audience &&
         aGrades === gradesKey
       );
     });
@@ -404,7 +431,9 @@ export const PrincipalDashboard: React.FC<PrincipalDashboardProps> = ({ session 
       return;
     }
 
-    setIsPublishing(true);
+    if (isTeachers) setIsPublishingTeacher(true);
+    else setIsPublishingStudent(true);
+
     try {
       const publisherName =
         session.name && !isGenericPrincipalSender(session.name)
@@ -413,19 +442,33 @@ export const PrincipalDashboard: React.FC<PrincipalDashboardProps> = ({ session 
       await appDataService.addAnnouncement({
         title: trimmedTitle,
         content: trimmedContent,
-        target: newTarget,
+        target: audience,
         targetGrades: gradesToSave,
-        priority: newPriority,
+        priority: pickedPriority,
         senderName: publisherName,
         senderRoleAr: 'مدير المدرسة',
         schoolId: session.schoolId,
       });
 
-      setNewTitle('');
-      setNewContent('');
-      setSelectedTargetGrades([]);
+      if (isTeachers) {
+        setTeacherTitle('');
+        setTeacherContent('');
+        setTeacherTargetGrades([]);
+      } else {
+        setStudentTitle('');
+        setStudentContent('');
+        setStudentTargetGrades([]);
+      }
+
+      const audienceLabel = isTeachers ? 'المعلمين' : 'الطلاب';
+      const gradeSummary =
+        gradesToSave[0] === 'all'
+          ? isTeachers
+            ? 'الكل'
+            : 'الجميع'
+          : formatAnnouncementTargetGradesAr(gradesToSave);
       setSuccessMsg(
-        `✅ تم نشر التعميم بنجاح وإرساله إلى (${formatAnnouncementTargetGradesAr(gradesToSave)}).`
+        `✅ تم نشر تعميم ${audienceLabel} بنجاح وإرساله إلى (${gradeSummary}).`
       );
       setTimeout(() => setSuccessMsg(null), 3500);
     } catch (err: unknown) {
@@ -433,7 +476,8 @@ export const PrincipalDashboard: React.FC<PrincipalDashboardProps> = ({ session 
       setSuccessMsg('حدث خطأ أثناء النشر، يرجى المحاولة مرة أخرى.');
       setTimeout(() => setSuccessMsg(null), 3000);
     } finally {
-      setIsPublishing(false);
+      if (isTeachers) setIsPublishingTeacher(false);
+      else setIsPublishingStudent(false);
     }
   };
 
@@ -579,6 +623,7 @@ export const PrincipalDashboard: React.FC<PrincipalDashboardProps> = ({ session 
           {activeTab === 'statistics' && (
             <PrincipalStatsTab
               submissions={submissions}
+              announcements={announcements}
               schoolId={session.schoolId}
               schoolName={formatArabicSchoolName(session.schoolName, session.schoolId)}
               principalName={session.name}
@@ -586,156 +631,109 @@ export const PrincipalDashboard: React.FC<PrincipalDashboardProps> = ({ session 
             />
           )}
 
-          {/* TAB 2: ANNOUNCEMENTS & NOTES */}
-          {activeTab === 'announcements' && (
-            <div className="space-y-6">
-              <div className="relative overflow-hidden rounded-[28px] bg-gradient-to-l from-[#B3CDE8] to-[#CBE0F4] border border-[#9BBEDF] shadow-[0_6px_20px_rgba(26,58,95,0.08)] px-4 py-5 sm:px-6 sm:py-6 text-center space-y-1.5 mb-2 text-[#1A3A5F]">
-                <div className="relative z-10 space-y-1.5">
-                  <div className="flex items-center justify-center gap-2.5">
-                    <div className="w-9 h-9 rounded-2xl bg-white border border-[#DCE7F3] flex items-center justify-center shadow-xs shrink-0">
-                      <GraduationCap className="w-5 h-5 text-[#1F5AAA]" />
+          {/* TAB 2: ANNOUNCEMENTS & NOTES (Split into Separate Teachers & Students Sections) */}
+          {activeTab === 'announcements' && (() => {
+            const activeAnnouncements = announcements.filter((a) => !isCircularArchivedByRecipients(a));
+            const archivedReadAnnouncements = announcements.filter((a) => isCircularArchivedByRecipients(a));
+
+            const toggleGradeSelection = (
+              setter: React.Dispatch<React.SetStateAction<string[]>>,
+              gId: string
+            ) => {
+              setter((prev) => (prev.includes(gId) ? prev.filter((x) => x !== gId) : [...prev, gId]));
+            };
+
+            return (
+              <div className="space-y-6">
+                <div className="relative overflow-hidden rounded-[28px] bg-gradient-to-l from-[#B3CDE8] to-[#CBE0F4] border border-[#9BBEDF] shadow-[0_6px_20px_rgba(26,58,95,0.08)] px-4 py-5 sm:px-6 sm:py-6 text-center space-y-1.5 mb-2 text-[#1A3A5F]">
+                  <div className="relative z-10 space-y-1.5">
+                    <div className="flex items-center justify-center gap-2.5">
+                      <div className="w-9 h-9 rounded-2xl bg-white border border-[#DCE7F3] flex items-center justify-center shadow-xs shrink-0">
+                        <GraduationCap className="w-5 h-5 text-[#1F5AAA]" />
+                      </div>
+                      <h1 className="text-xl sm:text-3xl font-black text-[#1A3A5F]">
+                        لوحة مدير المدرسة
+                      </h1>
                     </div>
-                    <h1 className="text-xl sm:text-3xl font-black text-[#1A3A5F]">
-                      لوحة مدير المدرسة
-                    </h1>
+                    <p className="text-sm sm:text-base font-black text-[#1A3A5F]">
+                      أهلاً بك أ. {cleanPersonName(session.name || 'مدير المدرسة')}
+                    </p>
+                    <p className="text-xs sm:text-sm font-bold text-[#1F5AAA]">
+                      {formatArabicSchoolName(session.schoolName, session.schoolId)} — التعاميم والملاحظات الإدارية ({ACADEMIC_YEAR_FULL_AR})
+                    </p>
                   </div>
-                  <p className="text-sm sm:text-base font-black text-[#1A3A5F]">
-                    أهلاً بك أ. {cleanPersonName(session.name || 'مدير المدرسة')}
-                  </p>
-                  <p className="text-xs sm:text-sm font-bold text-[#1F5AAA]">
-                    {formatArabicSchoolName(session.schoolName, session.schoolId)} — التعاميم والملاحظات الإدارية
-                  </p>
                 </div>
-              </div>
-              {/* Create Announcement Form */}
-              <div className="bg-white rounded-2xl p-6 shadow-sm border border-[#DCE7F3]">
-                <h3 className="font-black text-base text-[#1A3A5F] mb-1 flex items-center gap-2">
-                  <Megaphone className="w-5 h-5 text-[#1F5AAA]" />
-                  نشر تعميم أو ملاحظة إدارية جديدة
-                </h3>
-                <p className="text-xs text-slate-600 font-semibold mb-4">
-                  يمكنك توجيه التعاميم والملاحظات المعتمدة إلى (الجميع / المعلمين فقط / الطلاب فقط)
-                </p>
 
-                <form onSubmit={handlePublish} className="space-y-3.5">
-                  <div>
-                    <label className="block text-xs font-bold text-[#1A3A5F] mb-1">عنوان التعميم أو الملاحظة:</label>
-                    <input
-                      type="text"
-                      value={newTitle}
-                      onChange={(e) => setNewTitle(e.target.value)}
-                      placeholder="مثال: موعد تسليم كشوفات الدرجات الشهرية"
-                      className="w-full px-3.5 py-2.5 text-xs sm:text-sm rounded-xl border border-[#DCE7F3] focus:outline-[#1F5AAA] bg-white font-semibold text-[#1A3A5F]"
-                      required
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-bold text-[#1A3A5F] mb-1">الفئة المستهدفة:</label>
-                      <select
-                        value={newTarget}
-                        onChange={(e) => setNewTarget(e.target.value as 'all' | 'teachers' | 'students')}
-                        className="w-full px-3.5 py-2.5 text-xs sm:text-sm rounded-xl border border-[#DCE7F3] bg-[#F4F8FC] font-bold text-[#1A3A5F] focus:outline-[#1F5AAA]"
-                      >
-                        <option value="all">📢 الجميع (المعلمين والطلاب)</option>
-                        <option value="teachers">👨‍🏫 المعلمون فقط</option>
-                        <option value="students">🎓 الطلاب فقط</option>
-                      </select>
+                {/* Two Separate Dedicated Circular Sections: Teachers & Students */}
+                <div className="grid grid-cols-1 gap-5">
+                  {/* SECTION 1: تعاميم وملاحظات المعلمين */}
+                  <div className="bg-white rounded-2xl p-5 sm:p-6 shadow-sm border-2 border-[#C6DCF2] space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6EEF7] pb-3">
+                      <div>
+                        <h3 className="font-black text-base text-[#1A3A5F] flex items-center gap-2">
+                          <Users className="w-5 h-5 text-[#1F5AAA]" />
+                          <span>القسم الأول: تعاميم وملاحظات المعلمين</span>
+                        </h3>
+                        <p className="text-xs text-slate-600 font-semibold mt-0.5">
+                          إرسال تعميم أو ملاحظة إلى معلمي صف محدد أو عدة صفوف أو اختيار الكل
+                        </p>
+                      </div>
+                      <span className="px-3 py-1 rounded-full bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2] text-[11px] font-black">
+                        خاص بالمعلمين
+                      </span>
                     </div>
 
-                    <div>
-                      <label className="block text-xs font-bold text-[#1A3A5F] mb-1">درجة الأهمية:</label>
-                      <select
-                        value={newPriority}
-                        onChange={(e) => setNewPriority(e.target.value as 'عاجل' | 'هام' | 'عادي')}
-                        className="w-full px-3.5 py-2.5 text-xs sm:text-sm rounded-xl border border-[#DCE7F3] bg-[#F4F8FC] font-bold text-[#1A3A5F] focus:outline-[#1F5AAA]"
-                      >
-                        <option value="عادي">عادي</option>
-                        <option value="هام">هام</option>
-                        <option value="عاجل">عاجل جداً</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  {/* Multi-Grade Targeting Selector */}
-                  {(() => {
-                    const registeredGrades = Array.from(
-                      new Set(
-                        authService
-                          .getRegisteredCodes()
-                          .filter(
-                            (c) =>
-                              (c.schoolId || '').trim().toLowerCase() ===
-                              (session.schoolId || '').trim().toLowerCase()
-                          )
-                          .map((c) => normalizeGradeCode(c.grade || (c as any).class, c.code))
-                          .filter((g) => /^\d+$/.test(g))
-                      )
-                    );
-                    const baseGrades = ['7', '8', '9'];
-                    const extraGrades = showAll12Grades
-                      ? ['1', '2', '3', '4', '5', '6', '10', '11', '12']
-                      : registeredGrades.filter((g) => !baseGrades.includes(g));
-                    const visibleGrades = Array.from(new Set([...baseGrades, ...extraGrades])).sort(
-                      (a, b) => Number(a) - Number(b)
-                    );
-                    const gradeLabelMap: Record<string, string> = {
-                      '1': 'الصف الأول',
-                      '2': 'الصف الثاني',
-                      '3': 'الصف الثالث',
-                      '4': 'الصف الرابع',
-                      '5': 'الصف الخامس',
-                      '6': 'الصف السادس',
-                      '7': 'الصف السابع',
-                      '8': 'الصف الثامن',
-                      '9': 'الصف التاسع',
-                      '10': 'الصف العاشر',
-                      '11': 'الصف الحادي عشر',
-                      '12': 'الصف الثاني عشر',
-                    };
-
-                    const toggleGrade = (gId: string) => {
-                      setSelectedTargetGrades((prev) =>
-                        prev.includes(gId) ? prev.filter((x) => x !== gId) : [...prev, gId]
-                      );
-                    };
-
-                    return (
-                      <div className="rounded-xl bg-[#F4F8FC] border border-[#DCE7F3] p-3 space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <label className="text-xs font-black text-[#1A3A5F]">
-                            تحديد الصف أو الصفوف المراد إرسال التعميم لها:
-                          </label>
-                          <button
-                            type="button"
-                            onClick={() => setShowAll12Grades((p) => !p)}
-                            className="text-[11px] font-bold text-[#1F5AAA] hover:underline cursor-pointer"
-                          >
-                            {showAll12Grades ? 'عرض الصفوف الأساسية (7 - 9)' : 'عرض كافة الصفوف (1 - 12)'}
-                          </button>
+                    <form onSubmit={(e) => handlePublishForAudience('teachers', e)} className="space-y-3.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-bold text-[#1A3A5F] mb-1">عنوان التعميم أو الملاحظة للمعلمين:</label>
+                          <input
+                            type="text"
+                            value={teacherTitle}
+                            onChange={(e) => setTeacherTitle(e.target.value)}
+                            placeholder="مثال: موعد تسليم كشوفات الدرجات الشهرية"
+                            className="w-full px-3.5 py-2.5 text-xs sm:text-sm rounded-xl border border-[#DCE7F3] focus:outline-[#1F5AAA] bg-white font-semibold text-[#1A3A5F]"
+                            required
+                          />
                         </div>
+                        <div>
+                          <label className="block text-xs font-bold text-[#1A3A5F] mb-1">درجة الأهمية:</label>
+                          <select
+                            value={teacherPriority}
+                            onChange={(e) => setTeacherPriority(e.target.value as 'عاجل' | 'هام' | 'عادي')}
+                            className="w-full px-3.5 py-2.5 text-xs sm:text-sm rounded-xl border border-[#DCE7F3] bg-[#F4F8FC] font-bold text-[#1A3A5F] focus:outline-[#1F5AAA]"
+                          >
+                            <option value="عادي">عادي</option>
+                            <option value="هام">هام</option>
+                            <option value="عاجل">عاجل جداً</option>
+                          </select>
+                        </div>
+                      </div>
 
+                      <div className="rounded-xl bg-[#F4F8FC] border border-[#DCE7F3] p-3 space-y-2">
+                        <label className="block text-xs font-black text-[#1A3A5F]">
+                          تحديد صف المعلم أو عدة صفوف أو اختيار الكل:
+                        </label>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => setSelectedTargetGrades([])}
+                            onClick={() => setTeacherTargetGrades([])}
                             className={`px-3 py-1.5 rounded-xl text-xs font-black transition cursor-pointer border ${
-                              selectedTargetGrades.length === 0
+                              teacherTargetGrades.length === 0
                                 ? 'bg-[#1F5AAA] text-white border-[#194B91] shadow-2xs'
                                 : 'bg-white text-[#1A3A5F] border-[#DCE7F3] hover:bg-[#EEF5FC]'
                             }`}
                           >
-                            جميع الصفوف
+                            الكل (جميع معلمي الصفوف)
                           </button>
 
-                          {visibleGrades.map((gId) => {
-                            const isChecked = selectedTargetGrades.includes(gId);
+                          {STANDARD_GRADE_OPTIONS.map((g) => {
+                            const isChecked = teacherTargetGrades.includes(g.id);
                             return (
                               <button
-                                key={`ann-grade-${gId}`}
+                                key={`t-ann-grade-${g.id}`}
                                 type="button"
-                                onClick={() => toggleGrade(gId)}
+                                onClick={() => toggleGradeSelection(setTeacherTargetGrades, g.id)}
                                 className={`px-3 py-1.5 rounded-xl text-xs font-black transition cursor-pointer border ${
                                   isChecked
                                     ? 'bg-emerald-600 text-white border-emerald-700 shadow-2xs'
@@ -743,118 +741,250 @@ export const PrincipalDashboard: React.FC<PrincipalDashboardProps> = ({ session 
                                 }`}
                               >
                                 {isChecked ? '✓ ' : ''}
-                                {gradeLabelMap[gId] || `الصف ${gId}`}
+                                {g.label}
                               </button>
                             );
                           })}
                         </div>
-
                         <p className="text-[11px] font-bold text-[#5C7085]">
-                          سيصل التعميم إلى:{' '}
+                          سيصل للمعلمين في:{' '}
                           <span className="text-[#1F5AAA]">
-                            {formatAnnouncementTargetGradesAr(
-                              selectedTargetGrades.length > 0 ? selectedTargetGrades : ['all']
-                            )}
+                            {teacherTargetGrades.length === 0
+                              ? 'الكل (جميع الصفوف من الثالث الأساسي إلى الثالث الثانوي)'
+                              : formatAnnouncementTargetGradesAr(teacherTargetGrades)}
                           </span>
                         </p>
                       </div>
-                    );
-                  })()}
 
-                  <div>
-                    <label className="block text-xs font-bold text-[#1A3A5F] mb-1">نص التعميم أو الملاحظة:</label>
-                    <textarea
-                      rows={3}
-                      value={newContent}
-                      onChange={(e) => setNewContent(e.target.value)}
-                      placeholder="اكتب التوجيهات أو الملاحظات الإدارية..."
-                      className="w-full p-3 text-xs sm:text-sm rounded-xl border border-[#DCE7F3] focus:outline-[#1F5AAA] bg-white text-[#1A3A5F]"
-                      required
-                    />
-                  </div>
+                      <div>
+                        <label className="block text-xs font-bold text-[#1A3A5F] mb-1">نص التعميم أو الملاحظة للمعلمين:</label>
+                        <textarea
+                          rows={3}
+                          value={teacherContent}
+                          onChange={(e) => setTeacherContent(e.target.value)}
+                          placeholder="اكتب التوجيهات الإدارية أو الملاحظات الموجهة للمعلمين..."
+                          className="w-full p-3 text-xs sm:text-sm rounded-xl border border-[#DCE7F3] focus:outline-[#1F5AAA] bg-white text-[#1A3A5F]"
+                          required
+                        />
+                      </div>
 
-                  <div className="flex justify-end">
-                    <button
-                      type="submit"
-                      disabled={isPublishing}
-                      className="py-2.5 px-6 bg-[#1F5AAA] hover:bg-[#194B91] text-white text-xs sm:text-sm font-black rounded-xl transition shadow-sm flex items-center gap-2 cursor-pointer border border-[#194B91]"
-                    >
-                      <Send className="w-4 h-4" />
-                      <span>{isPublishing ? 'جاري النشر...' : 'نشر التعميم أو الملاحظة'}</span>
-                    </button>
-                  </div>
-                </form>
-              </div>
-
-              {/* Published Announcements List */}
-              <div className="space-y-3">
-                {announcements.length === 0 ? (
-                  <div className="bg-white rounded-2xl p-8 border border-[#DCE7F3] shadow-sm text-center text-slate-600 font-bold text-sm">
-                    لا توجد تعاميم وملاحظات منشورة بعد
-                  </div>
-                ) : (
-                  <>
-                    <h3 className="font-black text-[#1A3A5F] text-sm">
-                      التعاميم والملاحظات المنشورة حالياً ({announcements.length})
-                    </h3>
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {announcements.map((anc) => (
-                        <div
-                          key={anc.id}
-                          className="bg-white rounded-2xl p-5 border border-[#DCE7F3] shadow-sm flex flex-col justify-between"
+                      <div className="flex justify-end">
+                        <button
+                          type="submit"
+                          disabled={isPublishingTeacher}
+                          className="py-2.5 px-6 bg-[#1F5AAA] hover:bg-[#194B91] text-white text-xs sm:text-sm font-black rounded-xl transition shadow-sm flex items-center gap-2 cursor-pointer border border-[#194B91] disabled:opacity-50"
                         >
-                          <div>
-                            <div className="flex items-center justify-between flex-wrap gap-1.5 mb-2">
-                              <div className="flex items-center flex-wrap gap-1.5">
-                                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2]">
-                                  {anc.target === 'all'
-                                    ? 'موجه للجميع'
-                                    : anc.target === 'teachers'
-                                    ? 'للمعلمين فقط'
-                                    : 'للطلاب فقط'}
-                                </span>
-                                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                  {formatAnnouncementTargetGradesAr(anc.targetGrades)}
-                                </span>
-                              </div>
-                              <span
-                                className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
-                                  anc.priority === 'عاجل'
-                                    ? 'bg-rose-50 text-rose-800 border-rose-200'
-                                    : anc.priority === 'هام'
-                                    ? 'bg-amber-50 text-amber-900 border-amber-200'
-                                    : 'bg-slate-50 text-slate-700 border-slate-200'
+                          <Send className="w-4 h-4" />
+                          <span>{isPublishingTeacher ? 'جاري النشر...' : 'إرسال تعميم المعلمين'}</span>
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+
+                  {/* SECTION 2: تعاميم وملاحظات الطلاب */}
+                  <div className="bg-white rounded-2xl p-5 sm:p-6 shadow-sm border-2 border-emerald-200 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-100 pb-3">
+                      <div>
+                        <h3 className="font-black text-base text-[#1A3A5F] flex items-center gap-2">
+                          <GraduationCap className="w-5 h-5 text-emerald-700" />
+                          <span>القسم الثاني: تعاميم وملاحظات الطلاب</span>
+                        </h3>
+                        <p className="text-xs text-slate-600 font-semibold mt-0.5">
+                          إرسال تعميم أو ملاحظة إلى صف محدد أو عدة صفوف أو اختيار الجميع
+                        </p>
+                      </div>
+                      <span className="px-3 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 text-[11px] font-black">
+                        خاص بالطلاب
+                      </span>
+                    </div>
+
+                    <form onSubmit={(e) => handlePublishForAudience('students', e)} className="space-y-3.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-bold text-[#1A3A5F] mb-1">عنوان التعميم أو الملاحظة للطلاب:</label>
+                          <input
+                            type="text"
+                            value={studentTitle}
+                            onChange={(e) => setStudentTitle(e.target.value)}
+                            placeholder="مثال: جدول الاختبارات الشهرية والانضباط المدرسي"
+                            className="w-full px-3.5 py-2.5 text-xs sm:text-sm rounded-xl border border-[#DCE7F3] focus:outline-[#1F5AAA] bg-white font-semibold text-[#1A3A5F]"
+                            required
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold text-[#1A3A5F] mb-1">درجة الأهمية:</label>
+                          <select
+                            value={studentPriority}
+                            onChange={(e) => setStudentPriority(e.target.value as 'عاجل' | 'هام' | 'عادي')}
+                            className="w-full px-3.5 py-2.5 text-xs sm:text-sm rounded-xl border border-[#DCE7F3] bg-[#F4F8FC] font-bold text-[#1A3A5F] focus:outline-[#1F5AAA]"
+                          >
+                            <option value="عادي">عادي</option>
+                            <option value="هام">هام</option>
+                            <option value="عاجل">عاجل جداً</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl bg-[#F4F8FC] border border-[#DCE7F3] p-3 space-y-2">
+                        <label className="block text-xs font-black text-[#1A3A5F]">
+                          تحديد صف الطالب أو عدة صفوف أو اختيار الجميع:
+                        </label>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setStudentTargetGrades([])}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-black transition cursor-pointer border ${
+                              studentTargetGrades.length === 0
+                                ? 'bg-[#1F5AAA] text-white border-[#194B91] shadow-2xs'
+                                : 'bg-white text-[#1A3A5F] border-[#DCE7F3] hover:bg-[#EEF5FC]'
+                            }`}
+                          >
+                            الجميع (كل طلاب الصفوف)
+                          </button>
+
+                          {STANDARD_GRADE_OPTIONS.map((g) => {
+                            const isChecked = studentTargetGrades.includes(g.id);
+                            return (
+                              <button
+                                key={`s-ann-grade-${g.id}`}
+                                type="button"
+                                onClick={() => toggleGradeSelection(setStudentTargetGrades, g.id)}
+                                className={`px-3 py-1.5 rounded-xl text-xs font-black transition cursor-pointer border ${
+                                  isChecked
+                                    ? 'bg-emerald-600 text-white border-emerald-700 shadow-2xs'
+                                    : 'bg-white text-[#1A3A5F] border-[#DCE7F3] hover:bg-[#EEF5FC]'
                                 }`}
                               >
-                                {anc.priority}
-                              </span>
+                                {isChecked ? '✓ ' : ''}
+                                {g.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="text-[11px] font-bold text-[#5C7085]">
+                          سيصل للطلاب في:{' '}
+                          <span className="text-emerald-700">
+                            {studentTargetGrades.length === 0
+                              ? 'الجميع (جميع الصفوف من الثالث الأساسي إلى الثالث الثانوي)'
+                              : formatAnnouncementTargetGradesAr(studentTargetGrades)}
+                          </span>
+                        </p>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-[#1A3A5F] mb-1">نص التعميم أو الملاحظة للطلاب:</label>
+                        <textarea
+                          rows={3}
+                          value={studentContent}
+                          onChange={(e) => setStudentContent(e.target.value)}
+                          placeholder="اكتب التوجيهات أو الملاحظات الموجهة للطلاب..."
+                          className="w-full p-3 text-xs sm:text-sm rounded-xl border border-[#DCE7F3] focus:outline-[#1F5AAA] bg-white text-[#1A3A5F]"
+                          required
+                        />
+                      </div>
+
+                      <div className="flex justify-end">
+                        <button
+                          type="submit"
+                          disabled={isPublishingStudent}
+                          className="py-2.5 px-6 bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-black rounded-xl transition shadow-sm flex items-center gap-2 cursor-pointer border border-emerald-700 disabled:opacity-50"
+                        >
+                          <Send className="w-4 h-4" />
+                          <span>{isPublishingStudent ? 'جاري النشر...' : 'إرسال تعميم الطلاب'}</span>
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                </div>
+
+                {/* Read-to-Archive Notice Banner */}
+                <div className="rounded-2xl bg-[#EEF5FC] border border-[#C6DCF2] px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 text-[#1A3A5F] font-bold">
+                    <Archive className="w-4 h-4 text-[#1F5AAA] shrink-0" />
+                    <span>
+                      تُؤرشف التعاميم تلقائياً في أرشيف التعاميم بعد قراءتها من المرسل لهم ({archivedReadAnnouncements.length} تعميم مؤرشف بالتاريخ واليوم ومطوية).
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSidebarView('archive_circulars')}
+                    className="px-3 py-1.5 rounded-xl bg-[#1F5AAA] hover:bg-[#194B91] text-white text-xs font-black inline-flex items-center gap-1 shadow-2xs cursor-pointer transition shrink-0"
+                  >
+                    <span>فتح أرشيف التعاميم</span>
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Active Unread Announcements List */}
+                <div className="space-y-3">
+                  {activeAnnouncements.length === 0 ? (
+                    <div className="bg-white rounded-2xl p-8 border border-[#DCE7F3] shadow-sm text-center text-slate-600 font-bold text-sm">
+                      لا توجد تعاميم بانتظار القراءة حالياً — جميع التعاميم المقروءة محفوظة في أرشيف التعاميم
+                    </div>
+                  ) : (
+                    <>
+                      <h3 className="font-black text-[#1A3A5F] text-sm">
+                        التعاميم والملاحظات النشطة بانتظار القراءة ({activeAnnouncements.length})
+                      </h3>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {activeAnnouncements.map((anc) => (
+                          <div
+                            key={anc.id}
+                            className="bg-white rounded-2xl p-5 border border-[#DCE7F3] shadow-sm flex flex-col justify-between"
+                          >
+                            <div>
+                              <div className="flex items-center justify-between flex-wrap gap-1.5 mb-2">
+                                <div className="flex items-center flex-wrap gap-1.5">
+                                  <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2]">
+                                    {anc.target === 'all'
+                                      ? 'موجه للجميع'
+                                      : anc.target === 'teachers'
+                                      ? 'للمعلمين'
+                                      : 'للطلاب'}
+                                  </span>
+                                  <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                    {formatAnnouncementTargetGradesAr(anc.targetGrades)}
+                                  </span>
+                                </div>
+                                <span
+                                  className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                                    anc.priority === 'عاجل'
+                                      ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                      : anc.priority === 'هام'
+                                      ? 'bg-amber-50 text-amber-900 border-amber-200'
+                                      : 'bg-slate-50 text-slate-700 border-slate-200'
+                                  }`}
+                                >
+                                  {anc.priority}
+                                </span>
+                              </div>
+
+                              <h4 className="font-black text-[#1A3A5F] text-sm mb-1">{anc.title}</h4>
+                              <p className="text-xs text-slate-600 line-clamp-3 leading-relaxed mb-3 font-medium">{anc.content}</p>
                             </div>
 
-                            <h4 className="font-black text-[#1A3A5F] text-sm mb-1">{anc.title}</h4>
-                            <p className="text-xs text-slate-600 line-clamp-3 leading-relaxed mb-3 font-medium">{anc.content}</p>
+                            <div className="flex items-center justify-between pt-3 border-t border-slate-200 text-[11px] text-slate-600 font-semibold">
+                              <span>المرسل: {anc.senderName} ({anc.createdAt})</span>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await appDataService.deleteAnnouncement(anc.id);
+                                }}
+                                className="text-rose-700 hover:text-rose-900 font-bold cursor-pointer flex items-center gap-1"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>حذف</span>
+                              </button>
+                            </div>
                           </div>
-
-                          <div className="flex items-center justify-between pt-3 border-t border-slate-200 text-[11px] text-slate-600 font-semibold">
-                            <span>المرسل: {anc.senderName} ({anc.createdAt})</span>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await appDataService.deleteAnnouncement(anc.id);
-                              }}
-                              className="text-rose-700 hover:text-rose-900 font-bold cursor-pointer flex items-center gap-1"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>حذف</span>
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </>
-                )}
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* TAB 3: البريد (مراجعة واعتماد تقارير وأنشطة وفعاليات وكشوفات حضور المشرف) */}
           {activeTab === 'inbox' && (

@@ -101,8 +101,7 @@ export async function parseAndShuffleExcelQuestions(
     const opt3 = row[3] || '';
     const opt4 = row[4] || '';
     const answerCell = row[5] || '';
-    const pointsNum = Number(row[6]);
-    const points = Number.isFinite(pointsNum) && pointsNum > 0 ? Math.min(50, Math.round(pointsNum)) : 5;
+    const points = 5;
     const typeHint = (row[7] || '').toLowerCase();
 
     const nonEmptyOpts = [opt1, opt2, opt3, opt4].filter(Boolean);

@@ -18,16 +18,22 @@ import {
   Folder,
   FolderOpen,
   X,
+  Lock,
+  Unlock,
 } from 'lucide-react';
 import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import {
   ACADEMIC_MONTHS,
+  ACADEMIC_YEAR_FULL_AR,
   Announcement,
   DailyStatsArchiveRecord,
   HomeworkSubmission,
   MonthlyReportRecord,
+  MonthlyGradebookRecord,
+  MonthlySubjectGradesDoc,
   Question,
+  STANDARD_GRADE_OPTIONS,
   TeacherActivityArchiveBatch,
   TeacherActivityArchiveItem,
   SchoolActivityArchiveBatch,
@@ -44,11 +50,18 @@ import {
   getGradeLabelAr,
   getQuestionTimestamp,
   getSchoolActivityTimestamp,
+  isCircularArchivedByRecipients,
+  normalizeGradeCode,
 } from '../services/appData';
 import { authService } from '../services/authService';
 import { PrincipalStudentReportItem } from './PrincipalReportPdfModal';
 import { ComputerMonthFoldersGrid } from './ComputerMonthFoldersGrid';
 import { getAcademicMonthFromTimestamp } from './StudentSubjectGradeTables';
+import {
+  buildSubjectGradeDocId,
+  canonicalSubjectForGrading,
+  computeStudentSubjectMonthSummary,
+} from '../utils/gradingEngine';
 import {
   getSchoolPrincipalName,
   isGenericPrincipalSender,
@@ -75,11 +88,7 @@ interface PrincipalArchiveViewProps {
   onBackToDashboard: () => void;
 }
 
-const GRADES = [
-  { id: '7', label: 'الصف السابع' },
-  { id: '8', label: 'الصف الثامن' },
-  { id: '9', label: 'الصف التاسع' },
-] as const;
+const GRADES = STANDARD_GRADE_OPTIONS.map((g) => ({ id: g.id, label: g.label }));
 
 const staggerDelays = [
   'delay-[0ms]',
@@ -115,13 +124,16 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
   // Independent Grade & Filters State (no combined "all grades" option)
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedGrade, setSelectedGrade] = useState<string>('7');
-  const [selectedYear, setSelectedYear] = useState<number>(new Date().getFullYear());
+  const [selectedYear, setSelectedYear] = useState<number>(2026);
   const [openedMonthFolder, setOpenedMonthFolder] = useState<string | null>(null);
   const [expandedDayKeys, setExpandedDayKeys] = useState<Record<string, boolean>>({});
   const [selectedReportDetail, setSelectedReportDetail] = useState<any | null>(null);
 
   const [savedMonthlyReports, setSavedMonthlyReports] = useState<MonthlyReportRecord[]>([]);
   const [dailyStatsRecords, setDailyStatsRecords] = useState<DailyStatsArchiveRecord[]>([]);
+  const [subjectGradeDocs, setSubjectGradeDocs] = useState<MonthlySubjectGradesDoc[]>([]);
+  const [gbArchives, setGbArchives] = useState<MonthlyGradebookRecord[]>([]);
+  const [togglingArchiveLockId, setTogglingArchiveLockId] = useState<string | null>(null);
   const [teacherActivityBatches, setTeacherActivityBatches] = useState<TeacherActivityArchiveBatch[]>([]);
   const [liveQuestions, setLiveQuestions] = useState<Question[]>(() =>
     schoolId ? appDataService.getQuestions(undefined, undefined, schoolId) : []
@@ -157,6 +169,30 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
     let unsubReports = () => {};
     let unsubAct = () => {};
     let unsubQuestions = () => {};
+    let unsubGradebooks = () => {};
+
+    try {
+      const qGb = query(collection(db, 'monthlyGradebooks'), where('schoolId', '==', schoolId));
+      unsubGradebooks = onSnapshot(
+        qGb,
+        (snap) => {
+          const sgList: MonthlySubjectGradesDoc[] = [];
+          const gbList: MonthlyGradebookRecord[] = [];
+          snap.docs.forEach((d) => {
+            const data = d.data() as any;
+            if (data.schoolId && String(data.schoolId).trim().toLowerCase() !== normalizedSchool) return;
+            if (d.id.startsWith('sg_') || data?.recordType === 'monthly_subject_grades') {
+              sgList.push({ ...data, id: d.id } as MonthlySubjectGradesDoc);
+            } else if (d.id.startsWith('gb_') || data?.roster) {
+              gbList.push({ ...data, id: d.id } as MonthlyGradebookRecord);
+            }
+          });
+          setSubjectGradeDocs(sgList);
+          setGbArchives(gbList.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)));
+        },
+        () => {}
+      );
+    } catch {}
 
     try {
       const qRep = query(collection(db, 'monthlyReports'), where('schoolId', '==', schoolId));
@@ -235,46 +271,38 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
       unsubReports();
       unsubQuestions();
       unsubAct();
+      unsubGradebooks();
     };
   }, [schoolId]);
 
-  // Strict Grade Matching Helper (Independent grade isolation: 7, 8, or 9)
+  // Strict Grade Matching Helper (Supports grades 3..12 independently)
   const matchesGrade = (
     gradeVal?: string,
     codeVal?: string,
     targetGrade: string = selectedGrade
   ): boolean => {
-    const g = String(gradeVal || '').trim().toLowerCase();
+    const tNorm = normalizeGradeCode(targetGrade) || targetGrade;
+    const gNorm = normalizeGradeCode(gradeVal);
+    if (gNorm && gNorm !== 'all') {
+      return gNorm === tNorm;
+    }
     const c = String(codeVal || '').trim().toUpperCase();
+    const codeMatch = c.match(/^(?:STU|T)-(\d{1,2})-/);
+    if (codeMatch) {
+      return codeMatch[1] === tNorm;
+    }
+    return c.includes(`-${tNorm}-`);
+  };
 
-    if (targetGrade === '7') {
-      return g === '7' || g.includes('سابع') || g.includes('7') || c.includes('-7-') || c.startsWith('STU-7-');
-    }
-    if (targetGrade === '8') {
-      return (
-        g === '8' ||
-        g.includes('thamen') ||
-        g.includes('ثامن') ||
-        g.includes('8') ||
-        c.includes('-8-') ||
-        c.startsWith('STU-8-')
-      );
-    }
-    if (targetGrade === '9') {
-      return (
-        g === '9' ||
-        g.includes('tasea') ||
-        g.includes('تاسع') ||
-        g.includes('9') ||
-        c.includes('-9-') ||
-        c.startsWith('STU-9-')
-      );
-    }
-    return false;
+  const matchesSelectedAcademicYear = (yr?: number): boolean => {
+    if (!yr) return true;
+    if (selectedYear === 2026) return yr === 2026 || yr === 2027;
+    if (selectedYear === 2025) return yr === 2025 || yr === 2026;
+    return yr === selectedYear;
   };
 
   const selectedGradeLabel =
-    GRADES.find((g) => g.id === selectedGrade)?.label || 'الصف السابع';
+    GRADES.find((g) => g.id === selectedGrade)?.label || getGradeLabelAr(selectedGrade);
 
   // Helper to build student performance list for an independent grade
   const buildStudentPerformance = (
@@ -303,11 +331,10 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
     > = {};
 
     allCodes.forEach((c) => {
-      let g = c.grade;
+      let g = normalizeGradeCode(c.grade) || c.grade;
       if (!g) {
-        if (c.code.includes('-7-')) g = '7';
-        else if (c.code.includes('-8-')) g = '8';
-        else if (c.code.includes('-9-')) g = '9';
+        const m = c.code.toUpperCase().match(/^(?:STU|T)-(\d{1,2})-/);
+        if (m) g = m[1];
       }
       studentMap[c.code] = {
         code: c.code,
@@ -326,11 +353,10 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
     filteredSubs.forEach((s) => {
       const sc = s.studentCode || '';
       if (!studentMap[sc]) {
-        let g = s.grade || s.class;
+        let g = normalizeGradeCode(s.grade || s.class) || s.grade || s.class;
         if (!g) {
-          if (sc.includes('-7-')) g = '7';
-          else if (sc.includes('-8-')) g = '8';
-          else if (sc.includes('-9-')) g = '9';
+          const m = sc.toUpperCase().match(/^(?:STU|T)-(\d{1,2})-/);
+          if (m) g = m[1];
         }
         studentMap[sc] = {
           code: sc,
@@ -346,13 +372,68 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
       studentMap[sc].maxScore += Number(s.maxScore ?? 5);
     });
 
+    // Real 4-component student month totals (/100) from sg_* and gb_* for this grade
+    const normFilterGrade = normalizeGradeCode(gradeFilter) || gradeFilter;
+    const fourCompTotals: Record<string, number[]> = {};
+    const seenKeys = new Set<string>();
+
+    gbArchives
+      .filter((gb) => (normalizeGradeCode(gb.grade) || gb.grade) === normFilterGrade)
+      .forEach((gb) => {
+        const subjCanon = canonicalSubjectForGrading(gb.subject);
+        (gb.roster || []).forEach((r) => {
+          const codeKey = String(r.code || '').trim().toUpperCase();
+          if (!codeKey) return;
+          const dk = `${codeKey}_${subjCanon}_${gb.month}_${gb.year}`;
+          if (seenKeys.has(dk)) return;
+          seenKeys.add(dk);
+          const val =
+            typeof r.monthTotal === 'number'
+              ? r.monthTotal
+              : typeof r.percentage === 'number'
+              ? r.percentage
+              : 0;
+          if (!fourCompTotals[codeKey]) fourCompTotals[codeKey] = [];
+          fourCompTotals[codeKey].push(val);
+        });
+      });
+
+    subjectGradeDocs
+      .filter((sg) => (normalizeGradeCode(sg.grade) || sg.grade) === normFilterGrade)
+      .forEach((sg) => {
+        const subjCanon = canonicalSubjectForGrading(sg.subject);
+        Object.values(sg.students || {}).forEach((entry) => {
+          const codeKey = String(entry.studentCode || '').trim().toUpperCase();
+          if (!codeKey) return;
+          const dk = `${codeKey}_${subjCanon}_${sg.month}_${sg.year}`;
+          if (seenKeys.has(dk)) return;
+          seenKeys.add(dk);
+          const sum = computeStudentSubjectMonthSummary({
+            studentCode: entry.studentCode,
+            schoolId: schoolId || sg.schoolId || '',
+            subject: sg.subject,
+            grade: sg.grade,
+            month: sg.month,
+            allQuestions: liveQuestions,
+            allGrades: [],
+            allSubmissions: submissions,
+            archivedGradebooks: gbArchives,
+            subjectGradeDocs,
+          });
+          if (!fourCompTotals[codeKey]) fourCompTotals[codeKey] = [];
+          fourCompTotals[codeKey].push(sum.monthTotal);
+        });
+      });
+
     return Object.values(studentMap)
       .map((st) => {
+        const codeKey = String(st.code || '').trim().toUpperCase();
+        const fourList = fourCompTotals[codeKey] || [];
         const gpa =
-          st.maxScore > 0
+          fourList.length > 0
+            ? Math.round(fourList.reduce((acc, v) => acc + v, 0) / fourList.length)
+            : st.maxScore > 0
             ? Math.round((st.totalScore / st.maxScore) * 100)
-            : st.count > 0
-            ? 85
             : 0;
         let status = 'ناجح';
         if (gpa >= 90) status = 'متميز';
@@ -368,7 +449,7 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
       .sort((a, b) => b.gpa - a.gpa);
   };
 
-  // Monthly reports list strictly for independent grades ('7', '8', '9')
+  // Monthly reports list strictly for independent grades ('7', '8', '9', etc.)
   const monthlyReportsList = useMemo(() => {
     const list: Array<{
       id: string;
@@ -385,7 +466,7 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
 
     ACADEMIC_MONTHS.forEach((m) => {
       const yr = selectedYear;
-      ['7', '8', '9'].forEach((g) => {
+      STANDARD_GRADE_OPTIONS.forEach(({ id: g }) => {
         const students = buildStudentPerformance(g);
         const subsCount = students.reduce((sum, s) => sum + s.submissionsCount, 0);
         const avg =
@@ -406,14 +487,14 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
           studentsCount: students.length,
           avgScore: avg,
           passRate: pass,
-          archivedAt: `1446-1447هـ (${yr})`,
+          archivedAt: `1447-1448هـ (${yr}-${yr + 1})`,
           archived: true,
         });
       });
     });
 
     return list;
-  }, [submissions, selectedYear, schoolId]);
+  }, [submissions, selectedYear, schoolId, gbArchives, subjectGradeDocs, liveQuestions]);
 
   const filteredMonthlyReportsForGrade = useMemo(() => {
     return monthlyReportsList.filter((r) => {
@@ -435,8 +516,8 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
 
   const filteredDailyStatsForGrade = useMemo(() => {
     return dailyStatsRecords.filter((rec) => {
-      if (rec.grade !== selectedGrade) return false;
-      if (rec.year && rec.year !== selectedYear) return false;
+      if ((normalizeGradeCode(rec.grade) || rec.grade) !== selectedGrade) return false;
+      if (rec.year && !matchesSelectedAcademicYear(rec.year)) return false;
       if (searchQuery.trim()) {
         const q = searchQuery.trim().toLowerCase();
         const dayLabel = formatArabicDayLabel(rec.dayKey).toLowerCase();
@@ -511,7 +592,7 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
 
     return Array.from(byId.values())
       .filter((act) => {
-        if (act.year && act.year !== selectedYear) return false;
+        if (act.year && !matchesSelectedAcademicYear(act.year)) return false;
         if (act.grade && !matchesGrade(act.grade, '', selectedGrade)) return false;
         if (searchQuery.trim()) {
           const q = searchQuery.toLowerCase();
@@ -594,7 +675,7 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
 
     return Array.from(byId.values())
       .filter((act) => {
-        if (act.year && act.year !== selectedYear) return false;
+        if (act.year && !matchesSelectedAcademicYear(act.year)) return false;
         if (
           selectedSchoolActivityCat !== 'الكل' &&
           normalizeBucket(act.category) !== selectedSchoolActivityCat
@@ -638,12 +719,12 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
     currentAcademicMonth,
   ]);
 
-  // Filtered Circulars with resolved academic month, target grade matching & timestamp
+  // Filtered Circulars (Read & Archived by Recipients) with resolved academic month, target grade matching & timestamp
   const filteredCirculars = useMemo(() => {
     return announcements
-      .filter((a) => !isSimulationAnnouncement(a))
+      .filter((a) => !isSimulationAnnouncement(a) && isCircularArchivedByRecipients(a))
       .map((anc) => {
-        const ts = getQuestionTimestamp(anc) || Date.now();
+        const ts = anc.archivedAt || anc.lastReadAt || getQuestionTimestamp(anc) || Date.now();
         const mName =
           (anc as any)?.month && (ACADEMIC_MONTHS as readonly string[]).includes((anc as any).month)
             ? (anc as any).month
@@ -656,7 +737,7 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
         };
       })
       .filter((anc) => {
-        if (anc._year && anc._year !== selectedYear) return false;
+        if (anc._year && !matchesSelectedAcademicYear(anc._year)) return false;
         if (!doesAnnouncementMatchGrade(anc, selectedGrade)) return false;
         if (searchQuery.trim()) {
           const q = searchQuery.toLowerCase();
@@ -771,18 +852,23 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
                 ? 'أرشيف أنشطة المعلمين مصنفة في مجلدات شهرية وتواريخ يومية منسدلة'
                 : view === 'archive_school_activities'
                 ? 'التقارير والأنشطة والفعاليات المدرسية المعتمدة — تُؤرشف قبل بداية اليوم التالي وتُعرض حسب الصف'
-                : 'سجل الأرشيف المدرسي المعتمد'}
+                : 'التعاميم والملاحظات المؤرشفة تلقائياً بعد قراءتها من المرسل لهم — مرتبة بالتاريخ واليوم ومطوية'}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 bg-[#EEF5FC] px-3 py-1.5 rounded-xl border border-[#C6DCF2] text-xs font-bold text-[#1F5AAA] whitespace-nowrap shrink-0">
-          <School className="w-4 h-4" />
-          <span>{selectedGradeLabel}</span>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 bg-[#F4F8FC] px-3 py-1.5 rounded-xl border border-[#DCE7F3] text-xs font-black text-[#1A3A5F] whitespace-nowrap">
+            <span>{ACADEMIC_YEAR_FULL_AR}</span>
+          </div>
+          <div className="flex items-center gap-2 bg-[#EEF5FC] px-3 py-1.5 rounded-xl border border-[#C6DCF2] text-xs font-bold text-[#1F5AAA] whitespace-nowrap">
+            <School className="w-4 h-4" />
+            <span>{selectedGradeLabel}</span>
+          </div>
         </div>
       </div>
 
-      {/* Filter and Search Bar (Independent Grades Only — No "جميع الصفوف") */}
+      {/* Filter and Search Bar (Independent Grades 3..12 Only) */}
       <div className="bg-white rounded-2xl p-4 shadow-sm border border-[#DCE7F3] space-y-3">
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           {/* Search Box */}
@@ -797,16 +883,18 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
             />
           </div>
 
-          {/* Independent Grade Selector */}
+          {/* Independent Grade Selector (Third Basic .. Third Secondary) */}
           <div>
             <select
               value={selectedGrade}
               onChange={(e) => setSelectedGrade(e.target.value)}
               className="w-full px-3 py-2 text-xs rounded-xl border border-[#DCE7F3] bg-[#F4F8FC] font-bold text-[#1A3A5F] cursor-pointer"
             >
-              <option value="7">الصف السابع</option>
-              <option value="8">الصف الثامن</option>
-              <option value="9">الصف التاسع</option>
+              {STANDARD_GRADE_OPTIONS.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.label}
+                </option>
+              ))}
             </select>
           </div>
 
@@ -817,8 +905,8 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
               onChange={(e) => setSelectedYear(Number(e.target.value))}
               className="w-full px-3 py-2 text-xs rounded-xl border border-[#DCE7F3] bg-[#F4F8FC] font-bold text-[#1A3A5F] cursor-pointer"
             >
-              <option value={2026}>العام الدراسي 2025 - 2026م</option>
-              <option value={2025}>العام الدراسي 2024 - 2025م</option>
+              <option value={2026}>العام الدراسي 2026 - 2027م</option>
+              <option value={2025}>العام الدراسي 2025 - 2026م</option>
             </select>
           </div>
         </div>
@@ -1128,6 +1216,120 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
                         </div>
                       )
                     )}
+
+                    {/* Archived Teacher 4-Component Subject Gradebooks for this Grade & Month */}
+                    {(() => {
+                      const monthGradebooks = gbArchives.filter(
+                        (gb) =>
+                          (normalizeGradeCode(gb.grade) || gb.grade) === selectedGrade &&
+                          gb.month === openedMonthFolder &&
+                          matchesSelectedAcademicYear(gb.year)
+                      );
+                      if (monthGradebooks.length === 0) return null;
+                      return (
+                        <div className="space-y-2.5">
+                          <h3 className="text-xs sm:text-sm font-black text-[#1A3A5F] px-1">
+                            دفاتر الدرجات الشهرية المغلقة للمواد (واجب 20 + شفهي 20 + تحريري 40 + سلوك 20 = 100)
+                          </h3>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            {monthGradebooks.map((gb) => {
+                              const sgId = buildSubjectGradeDocId(
+                                schoolId || gb.schoolId,
+                                normalizeGradeCode(gb.grade) || gb.grade,
+                                gb.subject,
+                                gb.month,
+                                gb.year
+                              );
+                              const matchedSg = subjectGradeDocs.find((s) => s.id === sgId);
+                              const isUnlocked = Boolean(
+                                matchedSg?.principalUnlockedEdit ?? gb.principalUnlockedEdit
+                              );
+                              const isBusy = togglingArchiveLockId === sgId;
+                              return (
+                                <div
+                                  key={gb.id}
+                                  className="bg-white rounded-2xl p-4 border border-[#DCE7F3] shadow-sm flex flex-col justify-between gap-3"
+                                >
+                                  <div className="space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                      <span className="text-xs sm:text-sm font-black text-[#1A3A5F]">
+                                        {canonicalSubjectForGrading(gb.subject)} — {gb.month} {gb.year}
+                                      </span>
+                                      <span
+                                        className={`px-2 py-0.5 rounded-lg text-[10px] font-black inline-flex items-center gap-1 border ${
+                                          isUnlocked
+                                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                                        }`}
+                                      >
+                                        {isUnlocked ? (
+                                          <>
+                                            <Unlock className="w-3 h-3" />
+                                            <span>مفتوح بصلاحية المدير</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Lock className="w-3 h-3" />
+                                            <span>مغلق ومؤرشف</span>
+                                          </>
+                                        )}
+                                      </span>
+                                    </div>
+                                    <p className="text-[11px] font-semibold text-slate-600">
+                                      المعلم: {gb.teacherName || 'المعلم'} · عدد الطلاب: {gb.totalStudents} · متوسط الدرجة: {gb.averagePercentage} / 100
+                                    </p>
+                                  </div>
+
+                                  <div className="flex items-center gap-2 pt-2 border-t border-slate-200">
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={async () => {
+                                        if (!schoolId) return;
+                                        setTogglingArchiveLockId(sgId);
+                                        try {
+                                          await appDataService.setClosedMonthEditPermission({
+                                            docId: sgId,
+                                            schoolId,
+                                            grade: normalizeGradeCode(gb.grade) || gb.grade,
+                                            subject: canonicalSubjectForGrading(gb.subject),
+                                            month: gb.month,
+                                            year: gb.year,
+                                            allowEdit: !isUnlocked,
+                                            principalName: getSchoolPrincipalName(schoolId, schoolName) || 'مدير المدرسة',
+                                            existingStudents: matchedSg?.students,
+                                            archiveRecordId: gb.id,
+                                          });
+                                        } finally {
+                                          setTogglingArchiveLockId(null);
+                                        }
+                                      }}
+                                      className={`flex-1 py-2 px-3 rounded-xl text-xs font-black inline-flex items-center justify-center gap-1.5 transition cursor-pointer border ${
+                                        isUnlocked
+                                          ? 'bg-amber-600 hover:bg-amber-700 text-white border-amber-700'
+                                          : 'bg-[#1F5AAA] hover:bg-[#194B91] text-white border-[#194B91]'
+                                      } ${isBusy ? 'opacity-60 cursor-wait' : ''}`}
+                                    >
+                                      {isUnlocked ? (
+                                        <>
+                                          <Lock className="w-3.5 h-3.5 shrink-0" />
+                                          <span>إعادة إغلاق الشهر</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Unlock className="w-3.5 h-3.5 shrink-0" />
+                                          <span>منح صلاحية التعديل</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })()}
@@ -1662,7 +1864,7 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
                                           </p>
                                         </div>
 
-                                        <div className="flex items-center justify-between pt-3 border-t border-slate-200 text-[11px] text-slate-600 font-semibold">
+                                        <div className="flex items-center justify-between flex-wrap gap-2 pt-3 border-t border-slate-200 text-[11px] text-slate-600 font-semibold">
                                           <span>
                                             المرسل:{' '}
                                             {anc.senderName && !isGenericPrincipalSender(anc.senderName)
@@ -1672,7 +1874,9 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
                                           </span>
                                           <span className="flex items-center gap-1 text-emerald-700 font-bold">
                                             <CheckCircle2 className="w-3.5 h-3.5" />
-                                            <span>معتمد في السجل</span>
+                                            <span>
+                                              تمت القراءة والأرشفة ({Math.max(anc.readByCodes?.length || 0, 1)})
+                                            </span>
                                           </span>
                                         </div>
                                       </div>
@@ -1735,7 +1939,7 @@ export const PrincipalArchiveView: React.FC<PrincipalArchiveViewProps> = ({
                       </td>
                       <td className="py-1.5 px-3 font-bold text-[#1A3A5F]">{s.studentName}</td>
                       <td className="py-1.5 px-2 text-center font-black text-[#1F5AAA]">
-                        الصف {s.grade}
+                        {getGradeLabelAr(s.grade)}
                       </td>
                       <td className="py-1.5 px-2 text-center font-mono font-black text-[#1A3A5F] tabular-nums">
                         {s.submissionsCount}

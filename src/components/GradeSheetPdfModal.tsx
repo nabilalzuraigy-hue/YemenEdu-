@@ -23,6 +23,15 @@ export interface GradeSheetRosterItem {
   percentage: number;
   rating: string;
   ratingBadgeColor?: string;
+  homeworkCorrectCount?: number;
+  homeworkGivenCount?: number;
+  homeworkScore?: number;
+  deliveryDaysCount?: number;
+  oralScore?: number | null;
+  writtenScore?: number | null;
+  behaviorScore?: number | null;
+  monthTotal?: number;
+  termOutcomeText?: string;
 }
 
 interface GradeSheetPdfModalProps {
@@ -194,8 +203,9 @@ export const GradeSheetPdfModal: React.FC<GradeSheetPdfModalProps> = ({
       ctx.textAlign = 'left';
       ctx.fillStyle = '#374151';
       ctx.font = 'bold 18px Cairo, Tajawal, sans-serif';
-      ctx.fillText(`معلم المادة: ${teacherName}`, 60, 75);
-      ctx.fillText(`تاريخ الكشف: ${issueDateStr}`, 60, 110);
+      ctx.fillText(`معلم المادة: ${teacherName}`, 60, 70);
+      ctx.fillText(`العام الدراسي: 2026-2027م`, 60, 100);
+      ctx.fillText(`تاريخ الكشف: ${issueDateStr}`, 60, 130);
 
       ctx.strokeStyle = '#1E5AA8';
       ctx.lineWidth = 3;
@@ -225,15 +235,18 @@ export const GradeSheetPdfModal: React.FC<GradeSheetPdfModalProps> = ({
       ctx.fillStyle = '#1A3A5F';
       ctx.fillRect(60, startY, 1120, rowH);
       ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 18px Cairo, Tajawal, sans-serif';
-      ctx.fillText('#', 1140, startY + 31);
-      ctx.textAlign = 'right';
-      ctx.fillText('اسم الطالب كاملاً', 1070, startY + 31);
+      ctx.font = 'bold 16px Cairo, Tajawal, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('التسليمات', 620, startY + 31);
-      ctx.fillText('الدرجة', 460, startY + 31);
-      ctx.fillText('النسبة %', 310, startY + 31);
-      ctx.fillText('التقدير', 150, startY + 31);
+      ctx.fillText('#', 1150, startY + 31);
+      ctx.textAlign = 'right';
+      ctx.fillText('اسم الطالب', 1110, startY + 31);
+      ctx.textAlign = 'center';
+      ctx.fillText('الواجب/20', 760, startY + 31);
+      ctx.fillText('الشفهي/20', 640, startY + 31);
+      ctx.fillText('التحريري/40', 520, startY + 31);
+      ctx.fillText('السلوك/20', 400, startY + 31);
+      ctx.fillText('الشهر/100', 280, startY + 31);
+      ctx.fillText('المحصلة/20', 150, startY + 31);
 
       chunk.forEach((student, idx) => {
         const y = startY + (idx + 1) * rowH;
@@ -242,19 +255,29 @@ export const GradeSheetPdfModal: React.FC<GradeSheetPdfModalProps> = ({
         ctx.strokeStyle = '#E5E7EB';
         ctx.strokeRect(60, y, 1120, rowH);
 
+        const hwVal = student.homeworkScore ?? 0;
+        const oralTxt = student.oralScore !== null && student.oralScore !== undefined ? String(student.oralScore) : '—';
+        const writtenTxt = student.writtenScore !== null && student.writtenScore !== undefined ? String(student.writtenScore) : '—';
+        const behTxt = student.behaviorScore !== null && student.behaviorScore !== undefined ? String(student.behaviorScore) : '—';
+        const totVal = student.monthTotal ?? student.totalEarned;
+        const outcomeTxt = student.termOutcomeText || 'بانتظار 3 شهور';
+
         ctx.fillStyle = '#111827';
-        ctx.font = 'bold 17px Cairo, Tajawal, sans-serif';
+        ctx.font = 'bold 16px Cairo, Tajawal, sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText(String(pageIdx * rowsPerPage + idx + 1), 1140, y + 31);
+        ctx.fillText(String(pageIdx * rowsPerPage + idx + 1), 1150, y + 31);
         ctx.textAlign = 'right';
-        ctx.fillText(student.name || '', 1070, y + 31);
+        ctx.fillText(student.name || '', 1110, y + 31);
         ctx.textAlign = 'center';
-        ctx.fillText(String(student.submissionsCount), 620, y + 31);
-        ctx.fillText(`${student.totalEarned} / ${student.totalPossible}`, 460, y + 31);
-        ctx.fillStyle = student.percentage >= 50 ? '#047857' : '#DC2626';
-        ctx.fillText(`${student.percentage}%`, 310, y + 31);
+        ctx.fillText(`${hwVal} (${student.homeworkCorrectCount ?? 0}/${student.homeworkGivenCount ?? 0})`, 760, y + 31);
+        ctx.fillText(oralTxt, 640, y + 31);
+        ctx.fillText(writtenTxt, 520, y + 31);
+        ctx.fillText(behTxt, 400, y + 31);
+        ctx.fillStyle = totVal >= 50 ? '#047857' : '#DC2626';
+        ctx.fillText(`${totVal} / 100`, 280, y + 31);
         ctx.fillStyle = '#1A3A5F';
-        ctx.fillText(student.rating || '', 150, y + 31);
+        ctx.font = 'bold 14px Cairo, Tajawal, sans-serif';
+        ctx.fillText(outcomeTxt, 150, y + 31);
       });
 
       // Signatures Footer
@@ -605,7 +628,7 @@ export const GradeSheetPdfModal: React.FC<GradeSheetPdfModalProps> = ({
                 <div className="text-left space-y-0.5 text-xs font-semibold text-[#374151]">
                   <p>
                     العام الدراسي:{' '}
-                    <span className="font-bold text-[#111827]">1446-1447هـ / 2025-2026م</span>
+                    <span className="font-bold text-[#111827]">1447-1448هـ / 2026-2027م</span>
                   </p>
                   <p>
                     الصف والشعبة: <span className="font-bold text-[#1E5AA8]">{gradeLabel}</span>
@@ -683,35 +706,37 @@ export const GradeSheetPdfModal: React.FC<GradeSheetPdfModalProps> = ({
                 <thead>
                   <tr className="bg-[#1A3A5F] text-[#FFFFFF]">
                     <th className="py-2.5 px-2 text-center w-8 border-b border-[#2A4D77] font-bold">#</th>
-                    <th className="py-2.5 px-4 border-b border-[#2A4D77] font-bold">اسم الطالب كاملاً</th>
-                    <th className="py-2.5 px-2.5 text-center border-b border-[#2A4D77] font-bold">الشهر</th>
-                    <th className="py-2.5 px-2.5 text-center border-b border-[#2A4D77] font-bold">عدد التسليمات</th>
-                    <th className="py-2.5 px-3 text-center border-b border-[#2A4D77] font-bold">الدرجة المحصلة</th>
-                    <th className="py-2.5 px-2.5 text-center border-b border-[#2A4D77] font-bold">النسبة %</th>
-                    <th className="py-2.5 px-3 text-center border-b border-[#2A4D77] font-bold">التقدير العام</th>
-                    <th className="py-2.5 px-3 text-center border-b border-[#2A4D77] font-bold">الملاحظات</th>
+                    <th className="py-2.5 px-3 border-b border-[#2A4D77] font-bold">اسم الطالب كاملاً</th>
+                    <th className="py-2.5 px-2 text-center border-b border-[#2A4D77] font-bold">الواجب (/20)</th>
+                    <th className="py-2.5 px-2 text-center border-b border-[#2A4D77] font-bold">الشفهي (/20)</th>
+                    <th className="py-2.5 px-2 text-center border-b border-[#2A4D77] font-bold">التحريري (/40)</th>
+                    <th className="py-2.5 px-2 text-center border-b border-[#2A4D77] font-bold">السلوك (/20)</th>
+                    <th className="py-2.5 px-2 text-center border-b border-[#2A4D77] font-bold">الشهر (/100)</th>
+                    <th className="py-2.5 px-2 text-center border-b border-[#2A4D77] font-bold">المحصلة (/20)</th>
+                    <th className="py-2.5 px-2 text-center border-b border-[#2A4D77] font-bold">التقدير</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E5E7EB]">
                   {roster.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-8 text-center text-[#9CA3AF] font-bold">
+                      <td colSpan={9} className="py-8 text-center text-[#9CA3AF] font-bold">
                         لا توجد بيانات مسجلة في هذا الكشف
                       </td>
                     </tr>
                   ) : (
                     roster.map((student, idx) => {
-                      const isPassing = student.percentage >= 50;
+                      const monthScore = student.monthTotal ?? student.totalEarned;
+                      const isPassing = monthScore >= 50;
                       let badgeBg = 'bg-[#F3F4F6] text-[#374151] border-[#D1D5DB]';
-                      if (student.percentage >= 90) {
+                      if (monthScore >= 90) {
                         badgeBg = 'bg-[#D1FAE5] text-[#065F46] border-[#6EE7B7]';
-                      } else if (student.percentage >= 80) {
+                      } else if (monthScore >= 80) {
                         badgeBg = 'bg-[#DBEAFE] text-[#1E40AF] border-[#93C5FD]';
-                      } else if (student.percentage >= 65) {
+                      } else if (monthScore >= 65) {
                         badgeBg = 'bg-[#FEF3C7] text-[#92400E] border-[#FCD34D]';
-                      } else if (student.percentage >= 50) {
+                      } else if (monthScore >= 50) {
                         badgeBg = 'bg-[#FFEDD5] text-[#9A3412] border-[#FDBA74]';
-                      } else if (student.submissionsCount > 0) {
+                      } else if (student.submissionsCount > 0 || monthScore > 0) {
                         badgeBg = 'bg-[#FFE4E6] text-[#9F1239] border-[#FDA4AF]';
                       }
 
@@ -723,37 +748,40 @@ export const GradeSheetPdfModal: React.FC<GradeSheetPdfModalProps> = ({
                           <td className="py-2 px-2 text-center font-bold text-[#6B7280] border-l border-[#E5E7EB] tabular-nums">
                             {idx + 1}
                           </td>
-                          <td className="py-2 px-4 font-bold text-[#111827] border-l border-[#E5E7EB]">
+                          <td className="py-2 px-3 font-bold text-[#111827] border-l border-[#E5E7EB]">
                             {student.name}
                           </td>
-                          <td className="py-2 px-2.5 text-center font-semibold text-[#4B5563] border-l border-[#E5E7EB]">
-                            {monthLabel}
-                          </td>
-                          <td className="py-2 px-2.5 text-center font-bold border-l border-[#E5E7EB] tabular-nums">
-                            <span className="px-2 py-0.5 rounded-md bg-[#EFF6FF] text-[#1E40AF] border border-[#BFDBFE]">
-                              {student.submissionsCount}
+                          <td className="py-2 px-2 text-center border-l border-[#E5E7EB] tabular-nums">
+                            <span className="font-black text-[#1E40AF]">
+                              {student.homeworkScore ?? 0} / 20
+                            </span>
+                            <span className="block text-[9px] text-[#6B7280]">
+                              [{student.homeworkCorrectCount ?? 0}/{student.homeworkGivenCount ?? 0}] • {student.deliveryDaysCount ?? 0} يوم
                             </span>
                           </td>
-                          <td className="py-2 px-3 text-center border-l border-[#E5E7EB] tabular-nums">
-                            <span className="font-black text-[#1A3A5F]">{student.totalEarned}</span>
-                            <span className="text-[10px] text-[#6B7280] font-semibold mr-1">
-                              / {student.totalPossible}
+                          <td className="py-2 px-2 text-center font-bold text-[#1A3A5F] border-l border-[#E5E7EB] tabular-nums">
+                            {student.oralScore !== null && student.oralScore !== undefined ? `${student.oralScore} / 20` : '—'}
+                          </td>
+                          <td className="py-2 px-2 text-center font-bold text-[#1A3A5F] border-l border-[#E5E7EB] tabular-nums">
+                            {student.writtenScore !== null && student.writtenScore !== undefined ? `${student.writtenScore} / 40` : '—'}
+                          </td>
+                          <td className="py-2 px-2 text-center font-bold text-[#1A3A5F] border-l border-[#E5E7EB] tabular-nums">
+                            {student.behaviorScore !== null && student.behaviorScore !== undefined ? `${student.behaviorScore} / 20` : '—'}
+                          </td>
+                          <td className="py-2 px-2 text-center border-l border-[#E5E7EB] tabular-nums">
+                            <span className={`font-black ${isPassing ? 'text-[#047857]' : 'text-[#E11D48]'}`}>
+                              {monthScore} / 100
                             </span>
                           </td>
-                          <td className="py-2 px-2.5 text-center font-black border-l border-[#E5E7EB] tabular-nums">
-                            <span className={isPassing ? 'text-[#047857]' : 'text-[#E11D48]'}>
-                              {student.percentage}%
-                            </span>
+                          <td className="py-2 px-2 text-center border-l border-[#E5E7EB] text-[10px] font-bold text-[#1A3A5F]">
+                            {student.termOutcomeText || 'بانتظار اكتمال 3 شهور'}
                           </td>
-                          <td className="py-2 px-3 text-center border-l border-[#E5E7EB]">
+                          <td className="py-2 px-2 text-center">
                             <span
-                              className={`inline-block px-2 py-0.5 rounded-full text-[11px] font-bold border ${badgeBg}`}
+                              className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border ${badgeBg}`}
                             >
                               {student.rating}
                             </span>
-                          </td>
-                          <td className="py-2 px-3 text-center text-[#6B7280] font-semibold text-[11px]">
-                            {student.submissionsCount > 0 ? 'متابع ومشارك' : 'لم يسلم واجبات'}
                           </td>
                         </tr>
                       );

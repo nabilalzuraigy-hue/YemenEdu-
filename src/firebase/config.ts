@@ -6,7 +6,7 @@ import {
   persistentLocalCache,
   persistentMultipleTabManager,
   doc,
-  getDoc,
+  getDocFromServer,
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -19,13 +19,13 @@ const targetDatabaseId =
     ? firebaseConfig.firestoreDatabaseId
     : undefined;
 
-// Initialize Firestore with persistent local cache + auto-detect long polling (safe fallback for private browsing)
+// Initialize Firestore with forced long polling (prevents 10s WebChannel stalls in iframes/proxies) + persistent local cache
 export const db = (() => {
   try {
     return initializeFirestore(
       app,
       {
-        experimentalAutoDetectLongPolling: true,
+        experimentalForceLongPolling: true,
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
@@ -33,7 +33,17 @@ export const db = (() => {
       targetDatabaseId
     );
   } catch {
-    return targetDatabaseId ? getFirestore(app, targetDatabaseId) : getFirestore(app);
+    try {
+      return initializeFirestore(
+        app,
+        {
+          experimentalForceLongPolling: true,
+        },
+        targetDatabaseId
+      );
+    } catch {
+      return targetDatabaseId ? getFirestore(app, targetDatabaseId) : getFirestore(app);
+    }
   }
 })();
 export const auth = getAuth(app);
@@ -248,19 +258,35 @@ export async function ensureAuthReady(timeoutMs: number = 1500): Promise<string>
 }
 
 /**
- * Test connection on boot per Firebase skill directive with strict 5s timeout
+ * Test connection on boot per Firebase skill directive (getDocFromServer on test/connection)
  */
 export async function testFirestoreConnection() {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    setFirebaseError('الجهاز غير متصل بالإنترنت - تم تفعيل الوضع المحلي');
+    return;
+  }
+
   try {
     await withTimeout(
-      getDoc(doc(db, 'super_admins', 'owner-nabil')),
-      5000,
+      getDocFromServer(doc(db, 'test', 'connection')),
+      10000,
       'فحص الاتصال بقاعدة البيانات'
     );
-    console.log('✅ [Firebase Connection] Successfully connected to live Firestore (yemenedu-69e4e)!');
+    console.log('✅ [Firebase Connection] Successfully connected to live Firestore!');
     clearFirebaseError();
   } catch (error: any) {
-    console.log('ℹ️ [Firebase Connection Notice] testFirestoreConnection:', error?.message || error);
+    const msg = error instanceof Error ? error.message : String(error || '');
+    if (msg.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.', msg);
+    } else {
+      console.log('ℹ️ [Firebase Connection Notice] testFirestoreConnection:', msg);
+    }
     setFirebaseError('مشكلة اتصال - اضغط إعادة المحاولة');
   }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    testFirestoreConnection().catch(() => {});
+  });
 }

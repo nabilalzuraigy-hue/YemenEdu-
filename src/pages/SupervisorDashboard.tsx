@@ -61,6 +61,8 @@ import {
   formatDayKeyFromTimestamp,
   formatArabicDayLabel,
   getSchoolActivityTimestamp,
+  ACADEMIC_YEAR_FULL_AR,
+  normalizeGradeCode,
 } from '../services/appData';
 import { UnifiedSidebar, UnifiedSidebarView } from '../components/UnifiedSidebar';
 import { ScheduleGridView } from '../components/ScheduleGridView';
@@ -184,6 +186,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ sessio
   >(null);
   const [openedArchiveMonth, setOpenedArchiveMonth] = useState<string | null>(null);
   const [expandedArchiveDayKeys, setExpandedArchiveDayKeys] = useState<Record<string, boolean>>({});
+  const [archiveGradeFilter, setArchiveGradeFilter] = useState<string>('الكل');
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [toast, setToast] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
@@ -413,7 +416,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ sessio
     const compressedUrls: string[] = [];
     for (const file of picked) {
       try {
-        const { dataUrl } = await compressImageFile(file, { maxDimension: 1280, quality: 0.75 });
+        const { dataUrl } = await compressImageFile(file, { maxDimension: 800, quality: 0.75 });
         if (dataUrl) compressedUrls.push(dataUrl);
       } catch (err: any) {
         showToast('error', err?.message || 'يُسمح برفع الصور فقط (ممنوع رفع الفيديو).');
@@ -424,7 +427,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ sessio
       let combined = [...actImages, ...compressedUrls].slice(0, 3);
       let totalSize = combined.reduce((sum, img) => sum + img.length, 0);
       if (totalSize > 750_000) {
-        combined = await Promise.all(combined.map((url) => recompressDataUrl(url, 960, 0.7)));
+        combined = await Promise.all(combined.map((url) => recompressDataUrl(url, 800, 0.7)));
         totalSize = combined.reduce((sum, img) => sum + img.length, 0);
       }
       if (totalSize > 850_000) {
@@ -609,14 +612,18 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ sessio
     setIsDraftingReport(true);
 
     try {
+      const compressedPayloadImages = await Promise.all(
+        actImages.map(async (imgUrl) => ({
+          base64: await recompressDataUrl(imgUrl, 800, 0.72),
+          mimeType: 'image/jpeg',
+        }))
+      );
+
       const response = await fetch(resolveGeminiApiUrl('/api/gemini/draft-report-from-image'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          images: actImages.map((imgUrl) => ({
-            base64: imgUrl,
-            mimeType: 'image/jpeg',
-          })),
+          images: compressedPayloadImages,
           oneLineNote: cleanLine,
           category: actCategory,
           subType: actSubType,
@@ -719,7 +726,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ sessio
     let finalImages = actImages;
     let totalImgBytes = finalImages.reduce((s, x) => s + x.length, 0);
     if (totalImgBytes > 750_000) {
-      finalImages = await Promise.all(finalImages.map((url) => recompressDataUrl(url, 960, 0.7)));
+      finalImages = await Promise.all(finalImages.map((url) => recompressDataUrl(url, 800, 0.7)));
       totalImgBytes = finalImages.reduce((s, x) => s + x.length, 0);
     }
     if (totalImgBytes > 850_000) {
@@ -792,8 +799,9 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ sessio
     setIsParsingAttendance(true);
     try {
       const { dataUrl, base64, mimeType } = await compressImageFile(file, {
-        maxDimension: 1280,
+        maxDimension: 800,
         quality: 0.75,
+        documentMode: true,
       });
       setAttImagePreview(dataUrl);
 
@@ -916,8 +924,9 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ sessio
     setIsParsingSchedule(true);
     try {
       const { dataUrl, base64, mimeType } = await compressImageFile(file, {
-        maxDimension: 1280,
+        maxDimension: 800,
         quality: 0.75,
+        documentMode: true,
       });
       setSchedImagePreview(dataUrl);
 
@@ -1069,6 +1078,9 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ sessio
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm font-bold text-[#28486B]">
                   <span>الصفة: <strong className="text-[#1A3A5F] font-black">المشرف المدرسي — الترم الأول</strong></span>
                   <span className="text-[#1F5AAA] font-extrabold">{displaySchoolName}</span>
+                  <span className="px-2.5 py-0.5 rounded-full bg-white/90 border border-[#C6DCF2] text-[#1F5AAA] text-[11px] font-black">
+                    {ACADEMIC_YEAR_FULL_AR}
+                  </span>
                 </div>
               </div>
             </div>
@@ -1243,9 +1255,20 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ sessio
           const meta = archiveMetaMap[supervisorArchiveView];
           const ArchiveIcon = meta.Icon;
           const currentAcademicMonth = getCurrentAcademicMonth();
-          const categoryItems = activities.filter(
-            (a) => normalizeCategoryBucket(a.category) === meta.bucket
-          );
+          const categoryItems = activities.filter((a) => {
+            if (normalizeCategoryBucket(a.category) !== meta.bucket) return false;
+            if (archiveGradeFilter !== 'الكل') {
+              const raw = String(a.targetGrade || '').trim();
+              const isGeneral = !raw || raw === 'الكل' || raw === 'عام' || raw === 'all';
+              if (archiveGradeFilter === 'عام') {
+                if (!isGeneral) return false;
+              } else {
+                const norm = normalizeGradeCode(raw);
+                if (norm !== archiveGradeFilter && !isGeneral) return false;
+              }
+            }
+            return true;
+          });
           const monthItems = openedArchiveMonth
             ? categoryItems.filter(
                 (a) => getAcademicMonthFromTimestamp(resolveSupervisorActivityTimestamp(a)) === openedArchiveMonth
@@ -1277,9 +1300,14 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ sessio
                     <ArchiveIcon className="w-5 h-5" />
                   </div>
                   <div className="min-w-0">
-                    <h2 className="text-base sm:text-lg font-black text-[#1A3A5F] truncate">
-                      {meta.title}
-                    </h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-base sm:text-lg font-black text-[#1A3A5F] truncate">
+                        {meta.title}
+                      </h2>
+                      <span className="px-2.5 py-0.5 rounded-full bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2] text-[10px] font-black shrink-0">
+                        {ACADEMIC_YEAR_FULL_AR}
+                      </span>
+                    </div>
                     <p className="text-xs text-[#5C7085] font-semibold truncate">
                       {meta.subtitle}
                     </p>
@@ -1287,6 +1315,19 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ sessio
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={archiveGradeFilter}
+                    onChange={(e) => setArchiveGradeFilter(e.target.value)}
+                    className="px-3 py-2 rounded-xl border border-[#DCE7F3] bg-[#F4F8FC] text-[#1A3A5F] text-xs font-black focus:outline-none focus:border-[#1F5AAA] cursor-pointer"
+                  >
+                    <option value="الكل">كل الصفوف</option>
+                    <option value="عام">عام لجميع الصفوف</option>
+                    {GRADE_OPTIONS_12.map((g) => (
+                      <option key={`sup-arc-g-${g.id}`} value={g.id}>
+                        {g.label}
+                      </option>
+                    ))}
+                  </select>
                   {openedArchiveMonth && (
                     <button
                       type="button"
@@ -1306,6 +1347,7 @@ export const SupervisorDashboard: React.FC<SupervisorDashboardProps> = ({ sessio
                       setSupervisorArchiveView(null);
                       setOpenedArchiveMonth(null);
                       setExpandedArchiveDayKeys({});
+                      setArchiveGradeFilter('الكل');
                       setActiveTab('activities');
                     }}
                     className="px-4 py-2 rounded-xl bg-[#1F5AAA] hover:bg-[#194B91] text-white text-xs font-black flex items-center gap-1.5 transition shadow-sm cursor-pointer border border-[#194B91] whitespace-nowrap shrink-0"

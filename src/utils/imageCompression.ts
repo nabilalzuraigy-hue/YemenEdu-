@@ -29,13 +29,14 @@ export function assertImageOnlyFile(file: File): void {
 
 export function compressImageFile(
   file: File,
-  options?: { maxDimension?: number; quality?: number }
+  options?: { maxDimension?: number; quality?: number; documentMode?: boolean }
 ): Promise<CompressedImageResult> {
   assertImageOnlyFile(file);
 
-  const maxDimension = Math.min(1280, Math.max(320, options?.maxDimension ?? 1280));
-  const rawQuality = options?.quality ?? 0.74;
-  const quality = Math.min(0.8, Math.max(0.7, rawQuality));
+  const documentMode = Boolean(options?.documentMode);
+  const maxDimension = Math.min(1280, Math.max(320, options?.maxDimension ?? (documentMode ? 960 : 1280)));
+  const rawQuality = options?.quality ?? (documentMode ? 0.62 : 0.74);
+  const quality = Math.min(0.8, Math.max(documentMode ? 0.58 : 0.7, rawQuality));
 
   const processLoadedImage = (
     img: HTMLImageElement,
@@ -60,7 +61,7 @@ export function compressImageFile(
       const canvas = document.createElement('canvas');
       canvas.width = width;
       canvas.height = height;
-      const ctx = canvas.getContext('2d');
+      const ctx = canvas.getContext('2d', documentMode ? { willReadFrequently: true } : undefined);
       if (!ctx) {
         cleanup?.();
         reject(new Error('تعذر تهيئة ضغط الصورة على هذا المتصفح.'));
@@ -71,6 +72,24 @@ export function compressImageFile(
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, width, height);
       ctx.drawImage(img, 0, 0, width, height);
+
+      // Economic document mode: convert textbook/paper photo to crisp high-contrast grayscale (cuts JPEG size ~40% while sharpening text)
+      if (documentMode) {
+        try {
+          const imgData = ctx.getImageData(0, 0, width, height);
+          const d = imgData.data;
+          for (let i = 0; i < d.length; i += 4) {
+            const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+            const contrasted = Math.min(255, Math.max(0, Math.round((lum - 128) * 1.18 + 128)));
+            d[i] = contrasted;
+            d[i + 1] = contrasted;
+            d[i + 2] = contrasted;
+          }
+          ctx.putImageData(imgData, 0, 0);
+        } catch {
+          // ignore if canvas pixel manipulation is restricted
+        }
+      }
 
       const dataUrl = canvas.toDataURL('image/jpeg', quality);
       const base64 = dataUrl.split(',')[1] || '';

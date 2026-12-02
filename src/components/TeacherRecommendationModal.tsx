@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   appDataService,
+  getGradeLabelAr,
   TeacherRecommendation,
 } from '../services/appData';
 import { authService, UserSession } from '../services/authService';
@@ -57,14 +58,7 @@ export const TeacherRecommendationModal: React.FC<TeacherRecommendationModalProp
   const [recommendations, setRecommendations] = useState<TeacherRecommendation[]>([]);
   const [studentsList, setStudentsList] = useState<RosterStudent[]>([]);
 
-  const lockedGradeLabel =
-    teacherGrade === '7'
-      ? 'الصف السابع'
-      : teacherGrade === '8'
-      ? 'الصف الثامن'
-      : teacherGrade === '9'
-      ? 'الصف التاسع'
-      : `الصف ${teacherGrade}`;
+  const lockedGradeLabel = getGradeLabelAr(teacherGrade);
 
   const loadStudentsRoster = () => {
     if (!teacherSchoolId) {

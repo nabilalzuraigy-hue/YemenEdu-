@@ -193,7 +193,7 @@ export const PrincipalReportPdfModal: React.FC<PrincipalReportPdfModalProps> = (
       ctx.textAlign = 'left';
       ctx.fillStyle = '#374151';
       ctx.font = 'bold 18px Cairo, Tajawal, sans-serif';
-      ctx.fillText('العام الدراسي: 1446-1447هـ / 2025-2026م', 60, 75);
+      ctx.fillText('العام الدراسي: 1447-1448هـ / 2026-2027م', 60, 75);
       ctx.fillText(`تاريخ الإصدار: ${issueDateStr}`, 60, 110);
 
       ctx.strokeStyle = '#1E5AA8';
@@ -607,7 +607,7 @@ export const PrincipalReportPdfModal: React.FC<PrincipalReportPdfModalProps> = (
                 <div className="text-left space-y-0.5 text-xs font-semibold text-[#374151]">
                   <p>
                     العام الدراسي:{' '}
-                    <span className="font-bold text-[#111827]">1446-1447هـ / 2025-2026م</span>
+                    <span className="font-bold text-[#111827]">1447-1448هـ / 2026-2027م</span>
                   </p>
                   <p>
                     الصف الدراسي: <span className="font-bold text-[#1E5AA8]">{gradeLabel}</span>

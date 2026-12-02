@@ -44,6 +44,8 @@ import {
   handleFullWipe,
   extractGoogleDriveFileId,
   buildGoogleDrivePreviewUrl,
+  STANDARD_GRADE_OPTIONS,
+  normalizeGradeCode,
 } from '../services/appData';
 import * as XLSX from 'xlsx';
 
@@ -66,20 +68,12 @@ interface ParsedExcelRecord {
   generatedCode: string;
 }
 
-const ALL_GRADES_12: Array<{ id: string; name: string; stage: string }> = [
-  { id: '1', name: 'الصف الأول', stage: 'الأساسي' },
-  { id: '2', name: 'الصف الثاني', stage: 'الأساسي' },
-  { id: '3', name: 'الصف الثالث', stage: 'الأساسي' },
-  { id: '4', name: 'الصف الرابع', stage: 'الأساسي' },
-  { id: '5', name: 'الصف الخامس', stage: 'الأساسي' },
-  { id: '6', name: 'الصف السادس', stage: 'الأساسي' },
-  { id: '7', name: 'الصف السابع', stage: 'الأساسي' },
-  { id: '8', name: 'الصف الثامن', stage: 'الأساسي' },
-  { id: '9', name: 'الصف التاسع', stage: 'الأساسي' },
-  { id: '10', name: 'الصف العاشر', stage: 'الأول الثانوي' },
-  { id: '11', name: 'الصف الحادي عشر', stage: 'الثاني الثانوي' },
-  { id: '12', name: 'الصف الثاني عشر', stage: 'الثالث الثانوي' },
-];
+const ALL_GRADES_12: Array<{ id: string; name: string; stage: string }> =
+  STANDARD_GRADE_OPTIONS.map((g) => ({
+    id: g.id,
+    name: g.shortLabel,
+    stage: g.stage,
+  }));
 
 export const SystemAdminDashboard: React.FC<SystemAdminDashboardProps> = ({
   session,
@@ -124,7 +118,7 @@ export const SystemAdminDashboard: React.FC<SystemAdminDashboardProps> = ({
   const [singleName, setSingleName] = useState('');
   const [singlePhone, setSinglePhone] = useState('');
   const [singleRole, setSingleRole] = useState<UserRole>('teacher');
-  const [singleGrade, setSingleGrade] = useState<'7' | '8' | '9'>('8');
+  const [singleGrade, setSingleGrade] = useState<string>('8');
   const [singleSubject, setSingleSubject] = useState<SubjectItem>(ALL_SUBJECTS[5]); // العلوم
 
   // Google Drive Book State (No Large Files in Firestore, Links only)
@@ -1490,12 +1484,14 @@ export const SystemAdminDashboard: React.FC<SystemAdminDashboardProps> = ({
                   <label className="block text-xs font-bold text-gray-700 mb-1">الصف الدراسي للمادة:</label>
                   <select
                     value={singleGrade}
-                    onChange={(e) => setSingleGrade(e.target.value as '7' | '8' | '9')}
+                    onChange={(e) => setSingleGrade(e.target.value)}
                     className="w-full p-2.5 text-xs rounded-xl border border-gray-300 focus:outline-[#1E5AA8]"
                   >
-                    <option value="7">السابع الأساسي</option>
-                    <option value="8">الثامن الأساسي</option>
-                    <option value="9">التاسع الأساسي</option>
+                    {STANDARD_GRADE_OPTIONS.map((g) => (
+                      <option key={`single-t-grade-${g.id}`} value={g.id}>
+                        {g.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div>
@@ -1523,12 +1519,14 @@ export const SystemAdminDashboard: React.FC<SystemAdminDashboardProps> = ({
                 <label className="block text-xs font-bold text-gray-700 mb-1">الصف الدراسي:</label>
                 <select
                   value={singleGrade}
-                  onChange={(e) => setSingleGrade(e.target.value as '7' | '8' | '9')}
+                  onChange={(e) => setSingleGrade(e.target.value)}
                   className="w-full p-2.5 text-xs rounded-xl border border-gray-300 focus:outline-[#1E5AA8]"
                 >
-                  <option value="7">السابع الأساسي</option>
-                  <option value="8">الثامن الأساسي</option>
-                  <option value="9">التاسع الأساسي</option>
+                  {STANDARD_GRADE_OPTIONS.map((g) => (
+                    <option key={`single-s-grade-${g.id}`} value={g.id}>
+                      {g.label}
+                    </option>
+                  ))}
                 </select>
               </div>
             )}
@@ -1714,21 +1712,14 @@ export const SystemAdminDashboard: React.FC<SystemAdminDashboardProps> = ({
                       }
                     }
 
-                    // Clean grade number
-                    let cleanGrade = rawGrade.replace(/[^0-9]/g, '');
+                    // Clean grade number (supports Grades 3-9 + 10 الأول الثانوي / 11 الثاني الثانوي / 12 الثالث الثانوي)
+                    const normalizedParsedGrade = normalizeGradeCode(rawGrade);
+                    let cleanGrade =
+                      normalizedParsedGrade && normalizedParsedGrade !== 'all'
+                        ? normalizedParsedGrade
+                        : rawGrade.replace(/[^0-9]/g, '');
                     if (!cleanGrade) {
-                      if (rawGrade.includes('أول') || rawGrade.includes('الأول')) cleanGrade = '1';
-                      else if (rawGrade.includes('ثاني') || rawGrade.includes('الثاني')) cleanGrade = '2';
-                      else if (rawGrade.includes('ثالث') || rawGrade.includes('الثالث')) cleanGrade = '3';
-                      else if (rawGrade.includes('رابع') || rawGrade.includes('الرابع')) cleanGrade = '4';
-                      else if (rawGrade.includes('خامس') || rawGrade.includes('الخامس')) cleanGrade = '5';
-                      else if (rawGrade.includes('سادس') || rawGrade.includes('السادس')) cleanGrade = '6';
-                      else if (rawGrade.includes('سابع') || rawGrade.includes('السابع')) cleanGrade = '7';
-                      else if (rawGrade.includes('ثامن') || rawGrade.includes('الثامن')) cleanGrade = '8';
-                      else if (rawGrade.includes('تاسع') || rawGrade.includes('التاسع')) cleanGrade = '9';
-                      else if (rawGrade.includes('عاشر') || rawGrade.includes('العاشر')) cleanGrade = '10';
-                      else if (rawGrade.includes('حادي') || rawGrade.includes('الحادي')) cleanGrade = '11';
-                      else cleanGrade = rawGrade || '8';
+                      cleanGrade = '8';
                     }
 
                     // Subject code for teachers (always uppercase ASCII, Arabic-normalized)

@@ -45,6 +45,7 @@ import {
   getCurrentAcademicMonth,
   MonthlyGradebookRecord,
   MonthlyGradebookStudent,
+  MonthlySubjectGradesDoc,
   MonthlyHomeworkArchiveBatch,
   SchoolActivityArchiveBatch,
   SchoolActivityArchiveItem,
@@ -62,6 +63,9 @@ import {
   TeacherRecommendation,
   ClassSchedule,
   normalizeGradeCode,
+  ACADEMIC_YEAR_FULL_AR,
+  getGradeLabelAr,
+  isCircularReadByUser,
 } from '../services/appData';
 import { UnifiedSidebar, StudentArchiveSection } from '../components/UnifiedSidebar';
 import { StudentArchiveModal } from '../components/StudentArchiveModal';
@@ -74,6 +78,14 @@ import {
   getAcademicMonthFromTimestamp,
   resolveRecordTimestamp,
 } from '../components/StudentSubjectGradeTables';
+import {
+  calculateTermOutcome,
+  computeStudentSubjectDailyHomeworkStats,
+  computeStudentSubjectMonthSummary,
+  DailyMotivationalHomeworkResult,
+  formatScoreNumber,
+  resolveTermDefinitionForMonth,
+} from '../utils/gradingEngine';
 import { playGentleNotificationSound, unlockNotificationAudio } from '../services/soundUtils';
 import {
   formatArabicSchoolName,
@@ -81,7 +93,6 @@ import {
   isGenericPrincipalSender,
   isSimulationAnnouncement,
   cleanPersonName,
-  getGradeOrdinalAr,
 } from '../utils/schoolDisplay';
 import { compressImageFile } from '../utils/imageCompression';
 
@@ -164,24 +175,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
   const currentUser = session;
   const studentGrade = session.grade || session.class || '8';
   const studentClass = session.class || session.grade || '8';
-  const getGradeTitle = (g: string) => {
-    const map: Record<string, string> = {
-      '1': 'الصف الأول الأساسي',
-      '2': 'الصف الثاني الأساسي',
-      '3': 'الصف الثالث الأساسي',
-      '4': 'الصف الرابع الأساسي',
-      '5': 'الصف الخامس الأساسي',
-      '6': 'الصف السادس الأساسي',
-      '7': 'الصف السابع الأساسي',
-      '8': 'الصف الثامن الأساسي',
-      '9': 'الصف التاسع الأساسي (الشهادة العامة)',
-      '10': 'الصف العاشر (الأول الثانوي)',
-      '11': 'الصف الحادي عشر (الثاني الثانوي)',
-      '12': 'الصف الثاني عشر (الثالث الثانوي)',
-    };
-    return map[g] || `الصف ${g}`;
-  };
-  const gradeLabel = getGradeTitle(studentGrade);
+  const gradeLabel = getGradeLabelAr(studentGrade);
 
   // 5 Bottom Tabs: 'school_board' (لوحة المدرسة) | 'homework' (واجباتي) | 'announcements' (التعاميم) | 'grades' (درجاتي) | 'recommendations' (توصيات المعلم) + 'schedule' & private 'attendance' view
   const [navTab, setNavTab] = useState<'school_board' | 'homework' | 'announcements' | 'grades' | 'recommendations' | 'account' | 'schedule' | 'attendance'>('school_board');
@@ -249,6 +243,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
   const [selectedGradeMonth, setSelectedGradeMonth] = useState<string>('active'); // 'active' or archived recordId
   const [selectedGradeSubject, setSelectedGradeSubject] = useState<string>('الكل');
   const [archivedGradebooks, setArchivedGradebooks] = useState<MonthlyGradebookRecord[]>([]);
+  const [subjectGradeDocs, setSubjectGradeDocs] = useState<MonthlySubjectGradesDoc[]>([]);
 
   const rolloverTimestampRef = useRef<number>(0);
   rolloverTimestampRef.current = rolloverTimestamp;
@@ -257,6 +252,13 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
   const [userAnswers, setUserAnswers] = useState<Record<string, any>>({});
   const [answeredState, setAnsweredState] = useState<Record<string, boolean>>({});
   const [recentlyClosedQIds, setRecentlyClosedQIds] = useState<Record<string, boolean>>({});
+  const [localDailyAnswerResults, setLocalDailyAnswerResults] = useState<
+    Record<string, { isCorrect: boolean; timestamp: number }>
+  >({});
+  const [dailyJoyCard, setDailyJoyCard] = useState<{
+    subject: string;
+    result: DailyMotivationalHomeworkResult;
+  } | null>(null);
 
   // Daily Homework Archive Alert Modal State
   const studentArchiveAckStorageKey = `student_archive_alert_ack_${(session.schoolId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_')}_${(session.code || 'student').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
@@ -771,7 +773,13 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                     schoolId: data.schoolId || session.schoolId,
                     createdAt: data.createdAtFormatted || 'الآن',
                     timestamp: typeof data.timestamp === 'number' ? data.timestamp : undefined,
-                    readCount: 1,
+                    readCount: Number(data.readCount || 0),
+                    readByCodes: Array.isArray(data.readByCodes) ? data.readByCodes : undefined,
+                    readReceipts: Array.isArray(data.readReceipts) ? data.readReceipts : undefined,
+                    firstReadAt: typeof data.firstReadAt === 'number' ? data.firstReadAt : undefined,
+                    lastReadAt: typeof data.lastReadAt === 'number' ? data.lastReadAt : undefined,
+                    isArchivedByRead: typeof data.isArchivedByRead === 'boolean' ? data.isArchivedByRead : undefined,
+                    archivedAt: typeof data.archivedAt === 'number' ? data.archivedAt : undefined,
                   } as Announcement;
                 })
                 .filter(
@@ -857,10 +865,21 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
               }
             }
 
+            const sgDocs = allDocs
+              .filter(
+                (d: any) =>
+                  (String(d.id || '').startsWith('sg_') || d.recordType === 'monthly_subject_grades') &&
+                  (!d.grade || normalizeGradeCode(d.grade) === normalizeGradeCode(studentGrade) || d.grade === studentGrade || d.grade === studentClass)
+              )
+              .map((d: any) => d as MonthlySubjectGradesDoc);
+            setSubjectGradeDocs(sgDocs);
+
             const archives = allDocs
               .filter(
                 (d: any) =>
-                  !d.id.startsWith('meta_') &&
+                  !String(d.id || '').startsWith('meta_') &&
+                  !String(d.id || '').startsWith('sg_') &&
+                  d.recordType !== 'monthly_subject_grades' &&
                   (!d.grade || d.grade === studentGrade || d.grade === studentClass)
               )
               .map((d: any) => d as MonthlyGradebookRecord)
@@ -1098,9 +1117,15 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
     }).length;
   }, [questions, answeredMap, answeredState, activeSubmissions]);
 
-  const unreadAnnouncementsCount = useMemo(() => {
-    return announcements.filter((a) => a.id && !seenAnnouncementIds.has(String(a.id))).length;
-  }, [announcements, seenAnnouncementIds]);
+  const activeStudentAnnouncements = useMemo(() => {
+    return announcements.filter(
+      (a) => !isCircularReadByUser(a, session.code) && !(a.id && seenAnnouncementIds.has(String(a.id)))
+    );
+  }, [announcements, session.code, seenAnnouncementIds]);
+
+  const archivedStudentAnnouncementsCount = announcements.length - activeStudentAnnouncements.length;
+
+  const unreadAnnouncementsCount = activeStudentAnnouncements.length;
 
   const unreadRecommendationsCount = useMemo(() => {
     return recommendations.filter((r) => r.id && !seenRecommendationIds.has(String(r.id))).length;
@@ -1117,24 +1142,25 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
 
   const gradesTabBadgeCount = openHomeworkCount + unseenGradesCount;
 
-  const markAllAnnouncementsSeen = () => {
-    if (announcements.length === 0) return;
-    setSeenAnnouncementIds((prev) => {
-      const next = new Set(prev);
-      let changed = false;
-      announcements.forEach((a) => {
-        if (a.id && !next.has(String(a.id))) {
-          next.add(String(a.id));
-          changed = true;
-        }
-      });
-      if (changed) {
+  const handleMarkStudentCircularRead = async (anc: Announcement) => {
+    const idStr = String(anc.id || '');
+    if (idStr) {
+      setSeenAnnouncementIds((prev) => {
+        const next = new Set(prev);
+        next.add(idStr);
         saveSeenIds(seenAnnStorageKey, next);
         return next;
-      }
-      return prev;
+      });
+    }
+    setAnnouncementCount((prev) => Math.max(0, prev - 1));
+    await appDataService.markCircularAsRead(idStr, {
+      code: session.code,
+      name: cleanPersonName(session.name || 'الطالب'),
+      role: 'student',
+      grade: studentGrade,
     });
-    setAnnouncementCount(0);
+    setToastMsg('✅ تمت قراءة التعميم ونقله تلقائياً إلى أرشيف التعاميم');
+    setTimeout(() => setToastMsg(null), 3500);
   };
 
   const markAllRecommendationsSeen = () => {
@@ -1195,7 +1221,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
 
     announcements.forEach((a) => {
       const id = a.id ? String(a.id) : '';
-      if (id && !seenAnnouncementIds.has(id) && !notifiedAnnouncementIdsRef.current.has(id)) {
+      if (id && !isCircularReadByUser(a, session.code) && !seenAnnouncementIds.has(id) && !notifiedAnnouncementIdsRef.current.has(id)) {
         notifiedAnnouncementIdsRef.current.add(id);
         shouldRing = true;
       }
@@ -1306,23 +1332,46 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
 
     const correctOpt = question.correctOption !== undefined ? question.correctOption : question.correctIndex;
     const isCorrect = String(selectedOption) == String(correctOpt);
-    const score = isCorrect ? (question.points || 5) : 0;
+    // Strict Yemeni grading rule: single homework question is strictly 5 (correct) or 0 (wrong)
+    const score = isCorrect ? 5 : 0;
+    const nowTimestamp = Date.now();
 
-    if (isCorrect) {
+    const nextLocalAnswers = {
+      ...localDailyAnswerResults,
+      [question.id]: { isCorrect, timestamp: nowTimestamp },
+    };
+    setLocalDailyAnswerResults(nextLocalAnswers);
+
+    const subjForDaily = canonicalSubjectName(question.subject || 'العلوم');
+    const dailyStats = computeStudentSubjectDailyHomeworkStats({
+      studentCode,
+      schoolId: schoolId || '',
+      grade: studentGrade,
+      subject: subjForDaily,
+      allQuestions: rawClassQuestions,
+      allGrades: studentGrades,
+      allSubmissions: studentSubmissions,
+      localAnswers: nextLocalAnswers,
+    });
+
+    if (dailyStats.givenCount > 0) {
+      setDailyJoyCard({
+        subject: subjForDaily,
+        result: dailyStats,
+      });
+    }
+
+    if (isCorrect || dailyStats.scoreOutOf20 >= 15) {
       try {
         confetti({
-          particleCount: 40,
-          spread: 45,
+          particleCount: dailyStats.scoreOutOf20 >= 20 ? 85 : 45,
+          spread: dailyStats.scoreOutOf20 >= 20 ? 70 : 45,
           origin: { y: 0.7 },
         });
       } catch {
         // ignore
       }
     }
-
-
-
-    const nowTimestamp = Date.now();
 
     // Persist answeredQuestions record
     try {
@@ -1335,7 +1384,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
           questionId: question.id,
           isClosed: true,
           score,
-          maxScore: question.points || 5,
+          maxScore: 5,
           answeredAt: serverTimestamp(),
           timestamp: nowTimestamp,
           month: activeMonth,
@@ -1357,8 +1406,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
           examType: 'واجب تفاعلي',
           obtained: score,
           score,
-          total: question.points || 5,
-          maxScore: String(question.points || 5),
+          total: 5,
+          maxScore: '5',
           subject: question.subject,
           class: targetClass,
           grade: targetClass,
@@ -1386,7 +1435,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
           correctOption: correctOpt,
           isCorrect,
           score,
-          maxScore: question.points || 5,
+          maxScore: 5,
           subject: question.subject,
           class: targetClass,
           grade: targetClass,
@@ -1477,7 +1526,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
     }
   };
 
-  const latestAnnouncement = announcements.length > 0 ? announcements[0] : null;
+  const latestAnnouncement = activeStudentAnnouncements.length > 0 ? activeStudentAnnouncements[0] : null;
 
   if (!currentUser) {
     return (
@@ -1515,8 +1564,11 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                   أهلاً بك {cleanPersonName(session.name)}
                 </p>
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm font-bold text-[#28486B]">
-                  <span>الصف: <strong className="text-[#1A3A5F] font-black">{getGradeOrdinalAr(studentGrade)}</strong></span>
+                  <span>الصف: <strong className="text-[#1A3A5F] font-black">{gradeLabel}</strong></span>
                   <span className="text-[#1F5AAA] font-extrabold">{formatArabicSchoolName(session.schoolName, session.schoolId)}</span>
+                  <span className="px-2.5 py-0.5 rounded-full bg-white/90 border border-[#C6DCF2] text-[#1F5AAA] text-[11px] font-black">
+                    {ACADEMIC_YEAR_FULL_AR}
+                  </span>
                 </div>
               </div>
             </div>
@@ -1545,7 +1597,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
               <div
                 onClick={() => {
                   unlockNotificationAudio();
-                  markAllAnnouncementsSeen();
                   setNavTab('announcements');
                 }}
                 className="bg-white rounded-2xl p-4 sm:p-5 border border-[#9BBEDF] shadow-xs cursor-pointer hover:bg-[#F4F8FD] transition flex items-center justify-between gap-4"
@@ -1815,42 +1866,70 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                     }`}
                   >
                     {/* Subject Field Header */}
-                    <div
-                      className={`px-4 py-3 border-b flex flex-wrap items-center justify-between gap-2 ${
-                        sf.pendingCount > 0
-                          ? 'bg-amber-50 border-amber-300'
-                          : sf.totalCount > 0
-                          ? 'bg-[#EEF5FC] border-[#C6DCF2]'
-                          : 'bg-[#F4F8FC] border-[#DCE7F3]'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="w-8 h-8 rounded-xl bg-[#1F5AAA] text-white flex items-center justify-center shrink-0 shadow-xs">
-                          <BookOpen className="w-4 h-4" />
-                        </span>
-                        <div className="min-w-0">
-                          <h3 className="font-black text-xs sm:text-sm text-[#1A3A5F] truncate">
-                            واجب مادة: {sf.name}
-                          </h3>
-                          <p className="text-[11px] text-[#5C7085] font-semibold">
-                            {sf.totalCount > 0
-                              ? `${sf.totalCount} واجب / سؤال نشط لهذا الأسبوع`
-                              : 'واجب المادة جاهز لاستقبال واجبات الأسبوع الحالي'}
-                          </p>
-                        </div>
-                      </div>
+                    {(() => {
+                      const subjDaily = computeStudentSubjectDailyHomeworkStats({
+                        studentCode: session.code,
+                        schoolId: session.schoolId || '',
+                        grade: studentGrade,
+                        subject: sf.name,
+                        allQuestions: rawClassQuestions,
+                        allGrades: studentGrades,
+                        allSubmissions: studentSubmissions,
+                        localAnswers: localDailyAnswerResults,
+                      });
+                      return (
+                        <div
+                          className={`px-4 py-3 border-b flex flex-wrap items-center justify-between gap-2 ${
+                            sf.pendingCount > 0
+                              ? 'bg-amber-50 border-amber-300'
+                              : sf.totalCount > 0
+                              ? 'bg-[#EEF5FC] border-[#C6DCF2]'
+                              : 'bg-[#F4F8FC] border-[#DCE7F3]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="w-8 h-8 rounded-xl bg-[#1F5AAA] text-white flex items-center justify-center shrink-0 shadow-xs">
+                              <BookOpen className="w-4 h-4" />
+                            </span>
+                            <div className="min-w-0">
+                              <h3 className="font-black text-xs sm:text-sm text-[#1A3A5F] truncate">
+                                واجب مادة: {sf.name}
+                              </h3>
+                              <p className="text-[11px] text-[#5C7085] font-semibold">
+                                {sf.totalCount > 0
+                                  ? `${sf.totalCount} واجب / سؤال نشط لهذا الأسبوع`
+                                  : 'واجب المادة جاهز لاستقبال واجبات الأسبوع الحالي'}
+                              </p>
+                            </div>
+                          </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {sf.pendingCount > 0 && (
-                          <span className="px-2.5 py-1 rounded-full text-[11px] font-black bg-rose-600 text-white">
-                            {sf.pendingCount} جديد
-                          </span>
-                        )}
-                        <span className="px-2.5 py-1 rounded-full text-[11px] font-black bg-white text-[#1F5AAA] border border-[#C6DCF2]">
-                          {sf.totalCount} سؤال
-                        </span>
-                      </div>
-                    </div>
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            {subjDaily.givenCount > 0 && subjDaily.answeredCount > 0 && (
+                              <span
+                                className={`px-2.5 py-1 rounded-full text-[11px] font-black border ${
+                                  subjDaily.tier === 'hero'
+                                    ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                                    : subjDaily.tier === 'excellent'
+                                    ? 'bg-[#EEF5FC] text-[#1F5AAA] border-[#C6DCF2]'
+                                    : 'bg-amber-100 text-amber-900 border-amber-300'
+                                }`}
+                                title="درجة اليوم للعرض والتحفيز فقط ولا تدخل في حساب الشهر"
+                              >
+                                درجة اليوم = {formatScoreNumber(subjDaily.scoreOutOf20)} / 20 · {subjDaily.message}
+                              </span>
+                            )}
+                            {sf.pendingCount > 0 && (
+                              <span className="px-2.5 py-1 rounded-full text-[11px] font-black bg-rose-600 text-white">
+                                {sf.pendingCount} جديد
+                              </span>
+                            )}
+                            <span className="px-2.5 py-1 rounded-full text-[11px] font-black bg-white text-[#1F5AAA] border border-[#C6DCF2]">
+                              {sf.totalCount} سؤال
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {/* Subject Field Body */}
                     <div className="p-3.5 sm:p-4 bg-white">
@@ -2050,21 +2129,41 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                   <span>تعاميم وإعلانات إدارة المدرسة</span>
                 </h2>
                 <p className="text-xs text-[#5C7085] font-semibold mt-0.5">
-                  جميع التوجيهات الرسمية الصادرة من المدير والمعلمين
+                  بعد قراءة التعميم اضغط «تمت القراءة» ليتم نقله تلقائياً إلى أرشيف التعاميم ({ACADEMIC_YEAR_FULL_AR})
                 </p>
               </div>
-              <span className="px-3 py-1 rounded-full text-xs font-black bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2] shrink-0">
-                {announcements.length} تعاميم معتمدة
-              </span>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <span className="px-3 py-1 rounded-full text-xs font-black bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2]">
+                  {activeStudentAnnouncements.length} جديد
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveArchiveModal('monthly_circulars')}
+                  className="px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-black flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <Archive className="w-3.5 h-3.5" />
+                  <span>أرشيف التعاميم ({archivedStudentAnnouncementsCount})</span>
+                </button>
+              </div>
             </div>
 
             <div className="space-y-3">
-              {announcements.length === 0 ? (
-                <div className="bg-white rounded-2xl p-8 border border-[#DCE7F3] text-center text-[#5C7085] font-bold text-xs sm:text-sm shadow-xs">
-                  لا توجد تعاميم مرسلة من مدير المدرسة حالياً
+              {activeStudentAnnouncements.length === 0 ? (
+                <div className="bg-white rounded-2xl p-8 border border-[#DCE7F3] text-center text-[#5C7085] font-bold text-xs sm:text-sm shadow-xs space-y-2">
+                  <p>لا توجد تعاميم غير مقروءة حالياً.</p>
+                  {archivedStudentAnnouncementsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveArchiveModal('monthly_circulars')}
+                      className="px-4 py-2 rounded-xl bg-[#EEF5FC] hover:bg-[#DCEAF9] text-[#1F5AAA] border border-[#C6DCF2] text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Archive className="w-3.5 h-3.5" />
+                      <span>استعراض التعاميم المؤرشفة ({archivedStudentAnnouncementsCount})</span>
+                    </button>
+                  )}
                 </div>
               ) : (
-                announcements.map((a, aIdx) => {
+                activeStudentAnnouncements.map((a, aIdx) => {
                   const displaySender =
                     a.senderName && !isGenericPrincipalSender(a.senderName)
                       ? a.senderName
@@ -2101,13 +2200,20 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                       <h3 className="font-black text-sm text-[#1A3A5F] mb-1">
                         {a.title}
                       </h3>
-                      <p className="text-xs text-slate-700 font-medium leading-relaxed">
+                      <p className="text-xs text-slate-700 font-medium leading-relaxed whitespace-pre-wrap">
                         {a.content}
                       </p>
 
-                      <div className="mt-3 pt-3 border-t border-[#DCE7F3] flex items-center justify-between text-[11px] text-[#5C7085]">
+                      <div className="mt-3 pt-3 border-t border-[#DCE7F3] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5C7085]">
                         <span>المرسل: <strong className="text-[#1A3A5F]">{displaySender}</strong> ({a.senderRoleAr || 'مدير المدرسة'})</span>
-                        <span className="text-[#1F5AAA] font-black">معتمد رسمياً</span>
+                        <button
+                          type="button"
+                          onClick={() => handleMarkStudentCircularRead(a)}
+                          className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black flex items-center gap-1.5 transition cursor-pointer shadow-2xs"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>تمت القراءة (نقل للأرشيف)</span>
+                        </button>
                       </div>
                     </div>
                   );
@@ -2124,38 +2230,55 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
             ? archivedGradebooks.find((a) => a.id === selectedGradeMonth)
             : null;
           const studentArchived = selectedArchive?.roster?.find((st) => st.code === session.code);
-
-          const activeGradesList = studentGrades.filter((g) => {
-            if (!rolloverTimestamp) return true;
-            const ts = (g as any).timestamp || getQuestionTimestamp(g) || 0;
-            return ts >= rolloverTimestamp;
-          });
-
-          const activeSubsList = studentSubmissions.filter((s) => {
-            if (!rolloverTimestamp) return true;
-            const ts = (s as any).timestamp || getQuestionTimestamp(s) || 0;
-            return ts >= rolloverTimestamp;
-          });
+          const focusedMonthName = isViewingArchive && selectedArchive ? selectedArchive.month : activeMonth;
+          const activeTermDef = resolveTermDefinitionForMonth(focusedMonthName);
 
           const gradeSubjectOptions = Array.from(
             new Set<string>([
               ...subjects.map((s) => canonicalSubjectName(s.nameAr)).filter(Boolean),
               ...studentGrades.map((g) => canonicalSubjectName(g.subjectName || g.subject)).filter(Boolean),
               ...archivedGradebooks.map((a) => canonicalSubjectName(a.subject)).filter(Boolean),
+              ...subjectGradeDocs.map((d) => canonicalSubjectName(d.subject)).filter(Boolean),
             ])
           );
 
           const subjectSummaries = gradeSubjectOptions.map((subjName) => {
-            const subjGrades = activeGradesList.filter(
-              (g) => canonicalSubjectName(g.subjectName || g.subject) === subjName
+            const monthSummary = computeStudentSubjectMonthSummary({
+              studentCode: session.code,
+              schoolId: session.schoolId || '',
+              grade: studentGrade,
+              subject: subjName,
+              month: focusedMonthName,
+              allQuestions: rawClassQuestions,
+              allGrades: studentGrades,
+              allSubmissions: studentSubmissions,
+              archivedGradebooks,
+              subjectGradeDocs,
+            });
+            const termMonths = activeTermDef.months.map((mName) =>
+              computeStudentSubjectMonthSummary({
+                studentCode: session.code,
+                schoolId: session.schoolId || '',
+                grade: studentGrade,
+                subject: subjName,
+                month: mName,
+                allQuestions: rawClassQuestions,
+                allGrades: studentGrades,
+                allSubmissions: studentSubmissions,
+                archivedGradebooks,
+                subjectGradeDocs,
+              })
             );
-            const earned = subjGrades.reduce((s, g) => s + (Number(g.score ?? g.obtained) || 0), 0);
-            const max = subjGrades.reduce((s, g) => s + (Number(g.maxScore || g.total) || 5), 0);
+            const termOutcome = calculateTermOutcome(termMonths);
             return {
               name: subjName,
-              count: subjGrades.length,
-              earned,
-              max,
+              monthSummary,
+              termOutcome,
+              hasData:
+                monthSummary.homeworkGivenCount > 0 ||
+                monthSummary.oralScore !== null ||
+                monthSummary.writtenScore !== null ||
+                monthSummary.behaviorScore !== null,
             };
           });
 
@@ -2168,8 +2291,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                     <Calendar className="w-5 h-5" />
                   </div>
                   <div>
-                    <h4 className="text-xs sm:text-sm font-black text-[#1A3A5F]">سجل وكشف الدرجات الشهري</h4>
-                    <p className="text-[11px] text-[#5C7085] font-semibold">تصفية الدرجات حسب المادة الدراسية والشهر الحالي أو الشهور المؤرشفة</p>
+                    <h4 className="text-xs sm:text-sm font-black text-[#1A3A5F]">سجل وكشف الدرجات الشهري ({ACADEMIC_YEAR_FULL_AR})</h4>
+                    <p className="text-[11px] text-[#5C7085] font-semibold">4 تبويبات فقط: واجب (20) + شفهي (20) + تحريري (40) + سلوك (20) = 100 • المحصلة من 20 بعد 3 شهور</p>
                   </div>
                 </div>
 
@@ -2227,7 +2350,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                 </div>
               </div>
 
-              {/* ACTIVE MONTH VIEW (Student name box removed for maximum gradebook table space) */}
+              {/* ACTIVE MONTH VIEW */}
               {!isViewingArchive && (
                 <>
                   {/* بطاقات المواد الدراسية لاختيار مادة واحدة أو جميع المواد */}
@@ -2235,7 +2358,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                     <div className="flex items-center justify-between">
                       <h4 className="text-xs sm:text-sm font-black text-[#1A3A5F] flex items-center gap-2">
                         <BookOpen className="w-4 h-4 text-[#1F5AAA]" />
-                        <span>المواد الدراسية ({gradeSubjectOptions.length} مواد)</span>
+                        <span>ملخص المواد لشهر ({activeMonth}) — ({gradeSubjectOptions.length} مواد)</span>
                       </h4>
                       {selectedGradeSubject !== 'الكل' && (
                         <button
@@ -2268,16 +2391,19 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                                 className={`text-[11px] font-mono font-black px-1.5 py-0.5 rounded-md shrink-0 ${
                                   isSelected
                                     ? 'bg-white text-[#1F5AAA]'
-                                    : item.count > 0
+                                    : item.hasData
                                     ? 'bg-emerald-600 text-white'
                                     : 'bg-slate-200 text-slate-700'
                                 }`}
                               >
-                                {item.count > 0 ? `${item.earned}/${item.max}` : '0'}
+                                {formatScoreNumber(item.monthSummary.monthTotal)} / 100
                               </span>
                             </div>
-                            <p className={`text-[11px] ${isSelected ? 'text-[#DCE7F3] font-extrabold' : 'text-[#5C7085] font-semibold'}`}>
-                              {item.count > 0 ? `${item.count} تقييم مرصود` : 'لا توجد درجات بعد'}
+                            <p className={`text-[10px] font-bold ${isSelected ? 'text-[#DCE7F3]' : 'text-[#5C7085]'}`}>
+                              [ {item.monthSummary.homeworkCorrectCount} / {item.monthSummary.homeworkGivenCount} ] · درجة الواجب = {formatScoreNumber(item.monthSummary.homeworkScore)} / 20
+                            </p>
+                            <p className={`text-[10px] font-black mt-0.5 ${isSelected ? 'text-white' : item.termOutcome.isComplete ? 'text-emerald-700' : 'text-amber-700'}`}>
+                              {activeTermDef.outcomeLabel}: {item.termOutcome.displayText}
                             </p>
                           </button>
                         );
@@ -2285,30 +2411,54 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                     </div>
                   </div>
 
-                  {/* جدول كشف الدرجات لكل مادة: التاريخ | اليوم | عدد التسليم | الدرجة */}
+                  {/* جدول الـ 3 شهور والأربعة تبويبات والمحصلة لكل مادة */}
                   <StudentSubjectGradeTables
-                    grades={activeGradesList}
-                    submissions={activeSubsList}
+                    grades={studentGrades}
+                    submissions={studentSubmissions}
+                    allQuestions={rawClassQuestions}
                     subjectOptions={gradeSubjectOptions}
                     selectedSubject={selectedGradeSubject}
                     monthLabel={activeMonth}
+                    schoolId={session.schoolId || ''}
+                    studentGrade={studentGrade}
+                    archivedGradebooks={archivedGradebooks}
+                    subjectGradeDocs={subjectGradeDocs}
+                    studentCode={session.code}
                   />
                 </>
               )}
 
               {/* ARCHIVED MONTH VIEW */}
-              {isViewingArchive && selectedArchive && (
+              {isViewingArchive && selectedArchive && (() => {
+                const archivedSummary = computeStudentSubjectMonthSummary({
+                  studentCode: session.code,
+                  schoolId: session.schoolId || '',
+                  grade: studentGrade,
+                  subject: selectedArchive.subject,
+                  month: selectedArchive.month,
+                  allQuestions: rawClassQuestions,
+                  allGrades: studentGrades,
+                  allSubmissions: studentSubmissions,
+                  archivedGradebooks,
+                  subjectGradeDocs,
+                });
+
+                return (
                 <div className="space-y-4 animate-in fade-in">
                   <StudentSubjectGradeTables
-                    grades={studentGrades.filter((g) => ((g as any).month || getAcademicMonthFromTimestamp(resolveRecordTimestamp(g))) === selectedArchive.month)}
-                    submissions={studentSubmissions.filter((s) => ((s as any).month || getAcademicMonthFromTimestamp(resolveRecordTimestamp(s))) === selectedArchive.month)}
+                    grades={studentGrades}
+                    submissions={studentSubmissions}
+                    allQuestions={rawClassQuestions}
                     subjectOptions={gradeSubjectOptions}
                     selectedSubject={selectedGradeSubject}
                     monthLabel={selectedArchive.month}
+                    schoolId={session.schoolId || ''}
+                    studentGrade={studentGrade}
                     showAllSubjects={true}
-                    archivedGradebooks={archivedGradebooks.filter((a) => a.month === selectedArchive.month)}
+                    archivedGradebooks={archivedGradebooks}
+                    subjectGradeDocs={subjectGradeDocs}
                     studentCode={session.code}
-                    emptyTitle={`لا توجد تفاصيل تسليمات منفصلة في أرشيف شهر (${selectedArchive.month})`}
+                    emptyTitle={`لا توجد درجات منفصلة في أرشيف شهر (${selectedArchive.month})`}
                     emptySubtitle="يظهر ملخص الدرجات المعتمد أدناه."
                   />
                   <div className="bg-gradient-to-l from-[#B3CDE8] to-[#CBE0F4] border border-[#9BBEDF] rounded-2xl p-5 text-[#1A3A5F] shadow-[0_6px_20px_rgba(26,58,95,0.08)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -2320,7 +2470,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                         <div className="flex items-center flex-wrap gap-2">
                           <h3 className="font-black text-base text-[#1A3A5F]">كشف درجات مؤرشف لشهر ({selectedArchive.month})</h3>
                           <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-white text-[#1F5AAA] border border-[#DCE7F3] font-black">
-                            معتمد رسمياً
+                            معتمد ومغلق رسمياً
                           </span>
                         </div>
                         <p className="text-xs text-[#28486B] mt-0.5 font-semibold">
@@ -2348,39 +2498,52 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                         </span>
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
-                        <div className="p-3.5 bg-[#EEF5FC] rounded-xl border border-[#C6DCF2]">
-                          <span className="text-[11px] text-[#5C7085] font-bold block mb-1">الدرجة الإجمالية</span>
-                          <span className="text-base font-black text-[#1F5AAA]">
-                            {studentArchived.totalEarned} / {studentArchived.totalPossible}
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-center">
+                        <div className="p-3 bg-[#EEF5FC] rounded-xl border border-[#C6DCF2]">
+                          <span className="text-[11px] text-[#5C7085] font-bold block mb-1">الواجب (/20)</span>
+                          <span className="text-sm font-black text-[#1F5AAA] font-mono">
+                            {formatScoreNumber(archivedSummary.homeworkScore)} / 20
+                          </span>
+                          <span className="text-[10px] text-[#5C7085] block mt-0.5">
+                            ({archivedSummary.homeworkCorrectCount}/{archivedSummary.homeworkGivenCount})
                           </span>
                         </div>
 
-                        <div className="p-3.5 bg-emerald-50 rounded-xl border border-emerald-300">
-                          <span className="text-[11px] text-slate-700 font-bold block mb-1">النسبة المئوية</span>
+                        <div className="p-3 bg-[#F4F8FC] rounded-xl border border-[#DCE7F3]">
+                          <span className="text-[11px] text-[#5C7085] font-bold block mb-1">الشفهي (/20)</span>
+                          <span className="text-sm font-black text-[#1A3A5F] font-mono">
+                            {archivedSummary.oralScore !== null ? `${formatScoreNumber(archivedSummary.oralScore)} / 20` : '—'}
+                          </span>
+                        </div>
+
+                        <div className="p-3 bg-[#F4F8FC] rounded-xl border border-[#DCE7F3]">
+                          <span className="text-[11px] text-[#5C7085] font-bold block mb-1">التحريري (/40)</span>
+                          <span className="text-sm font-black text-[#1A3A5F] font-mono">
+                            {archivedSummary.writtenScore !== null ? `${formatScoreNumber(archivedSummary.writtenScore)} / 40` : '—'}
+                          </span>
+                        </div>
+
+                        <div className="p-3 bg-[#F4F8FC] rounded-xl border border-[#DCE7F3]">
+                          <span className="text-[11px] text-[#5C7085] font-bold block mb-1">السلوك (/20)</span>
+                          <span className="text-sm font-black text-[#1A3A5F] font-mono">
+                            {archivedSummary.behaviorScore !== null ? `${formatScoreNumber(archivedSummary.behaviorScore)} / 20` : '—'}
+                          </span>
+                        </div>
+
+                        <div className="p-3 bg-emerald-50 rounded-xl border border-emerald-300">
+                          <span className="text-[11px] text-slate-700 font-bold block mb-1">مجموع الشهر (/100)</span>
                           <span className="text-base font-black text-emerald-800 font-mono">
-                            {studentArchived.percentage}%
+                            {formatScoreNumber(archivedSummary.monthTotal)} / 100
                           </span>
-                        </div>
-
-                        <div className="p-3.5 bg-[#F4F8FC] rounded-xl border border-[#DCE7F3]">
-                          <span className="text-[11px] text-[#5C7085] font-bold block mb-1">عدد التسليمات</span>
-                          <span className="text-base font-black text-[#1A3A5F]">
-                            {studentArchived.submissionsCount} تسليم
-                          </span>
-                        </div>
-
-                        <div className="p-3.5 bg-amber-50 rounded-xl border border-amber-300">
-                          <span className="text-[11px] text-slate-700 font-bold block mb-1">التقدير النهائي</span>
-                          <span className="text-sm font-black text-amber-900">
-                            {studentArchived.rating}
+                          <span className="text-[10px] text-emerald-700 block mt-0.5">
+                            أيام التسليم: {archivedSummary.deliveryDaysCount} (معلومة فقط)
                           </span>
                         </div>
                       </div>
 
                       <div className="p-3 bg-[#F4F8FC] rounded-xl border border-[#DCE7F3] text-xs text-[#1A3A5F] font-semibold flex items-center gap-2">
                         <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                        <span>تم حفظ وتجميد كشف هذا الشهر بنجاح في سجلات المدرسة بـ Firestore وترحيل الكشف لبدء شهر جديد بعده.</span>
+                        <span>تم حفظ وتجميد كشف هذا الشهر بنجاح في سجلات المدرسة بـ Firestore ولا يُسمح بتعديله إلا بصلاحية مدير المدرسة.</span>
                       </div>
                     </div>
                   ) : (
@@ -2391,7 +2554,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                     </div>
                   )}
                 </div>
-              )}
+                );
+              })()}
             </div>
           );
         })()}
@@ -2813,7 +2977,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
             type="button"
             onClick={() => {
               unlockNotificationAudio();
-              markAllAnnouncementsSeen();
               setNavTab('announcements');
             }}
             className={`min-h-[50px] py-1.5 px-0.5 sm:px-1 rounded-2xl sm:rounded-full flex flex-col items-center justify-center gap-0.5 relative transition-all cursor-pointer ${
@@ -3041,13 +3204,16 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
         section={activeArchiveModal}
         session={session}
         questions={questions}
+        allQuestions={rawClassQuestions}
         archivedHomeworkBatches={combinedArchivedHomeworkBatches}
         archivedSchoolActivityBatches={combinedSchoolActivityArchives}
         approvedSchoolActivities={approvedSchoolActivities}
         submissions={studentSubmissions}
         studentGrades={studentGrades}
         archivedGradebooks={archivedGradebooks}
+        subjectGradeDocs={subjectGradeDocs}
         announcements={announcements}
+        seenAnnouncementIds={seenAnnouncementIds}
         recommendations={recommendations}
       />
 
@@ -3092,6 +3258,85 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ session }) =
                 عرض في الأرشيف
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* بطاقة فرح للطالب بعد حفظ واجب اليوم مباشرة (للعرض والتحفيز فقط — لا تدخل في حساب الشهر) */}
+      {dailyJoyCard && (
+        <div
+          dir="rtl"
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            className={`bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl border-2 text-center font-['Cairo'] animate-in fade-in zoom-in-95 space-y-4 ${
+              dailyJoyCard.result.tier === 'hero'
+                ? 'border-emerald-400'
+                : dailyJoyCard.result.tier === 'excellent'
+                ? 'border-[#64A5E6]'
+                : 'border-amber-300'
+            }`}
+          >
+            <div
+              className={`w-14 h-14 rounded-2xl flex items-center justify-center mx-auto border ${
+                dailyJoyCard.result.tier === 'hero'
+                  ? 'bg-emerald-50 text-emerald-600 border-emerald-200'
+                  : dailyJoyCard.result.tier === 'excellent'
+                  ? 'bg-[#EEF5FC] text-[#1F5AAA] border-[#C6DCF2]'
+                  : 'bg-amber-50 text-amber-600 border-amber-200'
+              }`}
+            >
+              <Award className="w-8 h-8" />
+            </div>
+
+            <div className="space-y-1">
+              <span className="text-[11px] font-black text-[#5C7085] block">
+                واجب اليوم — مادة {dailyJoyCard.subject}
+              </span>
+              <h3
+                className={`text-xl font-black ${
+                  dailyJoyCard.result.tier === 'hero'
+                    ? 'text-emerald-700'
+                    : dailyJoyCard.result.tier === 'excellent'
+                    ? 'text-[#1F5AAA]'
+                    : 'text-amber-800'
+                }`}
+              >
+                {dailyJoyCard.result.message}
+              </h3>
+            </div>
+
+            <div
+              className={`rounded-2xl p-4 border space-y-1.5 ${
+                dailyJoyCard.result.tier === 'hero'
+                  ? 'bg-emerald-50/70 border-emerald-200'
+                  : dailyJoyCard.result.tier === 'excellent'
+                  ? 'bg-[#EEF5FC] border-[#C6DCF2]'
+                  : 'bg-amber-50/70 border-amber-200'
+              }`}
+            >
+              <div className="text-lg font-black text-[#1A3A5F] tabular-nums">
+                [ درجة اليوم = {formatScoreNumber(dailyJoyCard.result.scoreOutOf20)} / 20 ]
+              </div>
+              <div className="text-xs font-bold text-[#5C7085] tabular-nums">
+                الأسئلة الصحيحة اليوم: {dailyJoyCard.result.correctCount} من {dailyJoyCard.result.givenCount}
+                {dailyJoyCard.result.answeredCount < dailyJoyCard.result.givenCount
+                  ? ` (تمت الإجابة على ${dailyJoyCard.result.answeredCount} من ${dailyJoyCard.result.givenCount})`
+                  : ''}
+              </div>
+            </div>
+
+            <p className="text-[11px] text-[#5C7085] font-semibold leading-relaxed">
+              تُعرض هذه الدرجة اليومية للتحفيز فقط، وتُحسب درجة الواجب الشهرية من مجموع الشهر الكلي.
+            </p>
+
+            <button
+              type="button"
+              onClick={() => setDailyJoyCard(null)}
+              className="w-full py-2.5 px-5 bg-[#1F5AAA] hover:bg-[#194B91] text-white rounded-xl text-xs font-black transition shadow-sm border border-[#194B91] cursor-pointer"
+            >
+              متابعة
+            </button>
           </div>
         </div>
       )}

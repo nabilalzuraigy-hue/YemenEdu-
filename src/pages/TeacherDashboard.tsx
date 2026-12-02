@@ -23,7 +23,6 @@ import {
   ArrowRight,
   ArrowLeft,
   MoveHorizontal,
-  Upload,
   X,
   Plus,
   Loader2,
@@ -32,6 +31,10 @@ import {
   RotateCcw,
   Folder,
   FolderOpen,
+  Lock,
+  Unlock,
+  Save,
+  ShieldCheck,
 } from 'lucide-react';
 import { collection, query, where, onSnapshot, addDoc, doc, serverTimestamp, setDoc, getDoc, updateDoc } from 'firebase/firestore';
 import { db, auth } from '../firebase/config';
@@ -40,6 +43,7 @@ import {
   convertFilesToLessonPages,
   MAX_LESSON_PAGES,
   PreparedLessonPage,
+  wipeLessonPagesFromMemory,
 } from '../utils/lessonFileConverter';
 import {
   shuffleAndBalanceQuestions,
@@ -47,22 +51,29 @@ import {
 } from '../utils/questionShuffle';
 import {
   appDataService,
+  ACADEMIC_YEAR_FULL_AR,
   Question,
   Announcement,
   GradeRecord,
+  HomeworkSubmission,
   isObjectiveQuestion,
   formatArabicDateTime,
   getQuestionTimestamp,
   doesAnnouncementMatchGrade,
   formatAnnouncementTargetGradesAr,
+  getGradeLabelAr,
+  isCircularReadByUser,
+  normalizeGradeCode,
   ACADEMIC_MONTHS,
   getCurrentAcademicMonth,
   MonthlyGradebookRecord,
   MonthlyGradebookStudent,
+  MonthlySubjectGradesDoc,
+  MonthlySubjectStudentManualScores,
   ClassSchedule,
 } from '../services/appData';
 import { playGentleNotificationSound } from '../services/soundUtils';
-import { GradeSheetPdfModal } from '../components/GradeSheetPdfModal';
+import { GradeSheetPdfModal, GradeSheetRosterItem } from '../components/GradeSheetPdfModal';
 import { UnifiedSidebar } from '../components/UnifiedSidebar';
 import { ScheduleGridView, doesSlotMatchTeacher } from '../components/ScheduleGridView';
 import { TeacherRecommendationModal } from '../components/TeacherRecommendationModal';
@@ -76,6 +87,23 @@ import {
   cleanPersonName,
   getGradeOrdinalAr,
 } from '../utils/schoolDisplay';
+import {
+  MAX_BEHAVIOR_SCORE,
+  MAX_HOMEWORK_SCORE,
+  MAX_ORAL_SCORE,
+  MAX_WRITTEN_SCORE,
+  TERM_DEFINITIONS,
+  TermDefinition,
+  buildSubjectGradeDocId,
+  calculateTermOutcome,
+  canonicalSubjectForGrading,
+  computeStudentSubjectMonthSummary,
+  formatScoreNumber,
+  getRatingForMonthScore,
+  resolveTermDefinitionForMonth,
+  roundToOneDecimal,
+  validateMonthlyComponentScore,
+} from '../utils/gradingEngine';
 
 interface TeacherDashboardProps {
   session: UserSession;
@@ -88,7 +116,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
     session.schoolId ? appDataService.getClassSchedules(session.schoolId).filter((s) => s.isApproved) : []
   );
   
-  const teacherGrade = (session.grade as '7' | '8' | '9') || '8';
+  const teacherGrade = String(normalizeGradeCode(session.grade) || session.grade || '8');
   const teacherClass = session.class || session.grade || '8';
   const teacherSchoolId = session.schoolId || '';
   const teacherSubject = session.subject || 'العلوم';
@@ -130,6 +158,22 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
   const [rolloverTimestamp, setRolloverTimestamp] = useState<number>(0);
   const [selectedMonthView, setSelectedMonthView] = useState<string>('active'); // 'active' or archived record ID
   const [archivedGradebooks, setArchivedGradebooks] = useState<MonthlyGradebookRecord[]>([]);
+  const [subjectGradeDocs, setSubjectGradeDocs] = useState<MonthlySubjectGradesDoc[]>([]);
+  const [rawClassGrades, setRawClassGrades] = useState<GradeRecord[]>(() =>
+    appDataService.getGrades(undefined, teacherSubject, teacherSchoolId, teacherGrade)
+  );
+  const [rawClassSubmissions, setRawClassSubmissions] = useState<HomeworkSubmission[]>(() =>
+    appDataService.getSubmissions(undefined, teacherGrade, teacherSubject, teacherSchoolId)
+  );
+  const [gradebookViewMode, setGradebookViewMode] = useState<'monthly_4tabs' | 'term_3months'>('monthly_4tabs');
+  const [selectedComponentTab, setSelectedComponentTab] = useState<'all' | 'homework' | 'oral' | 'written' | 'behavior'>('all');
+  const [selectedTermId, setSelectedTermId] = useState<TermDefinition['id']>(() =>
+    resolveTermDefinitionForMonth(getCurrentAcademicMonth()).id
+  );
+  const [manualScoresDraft, setManualScoresDraft] = useState<Record<string, { oral: string; written: string; behavior: string }>>({});
+  const [draftMonthKey, setDraftMonthKey] = useState<string>('');
+  const [gradeInputError, setGradeInputError] = useState<string | null>(null);
+  const [isSavingManualGrades, setIsSavingManualGrades] = useState<boolean>(false);
   const [isArchiving, setIsArchiving] = useState<boolean>(false);
   const [showArchiveConfirm, setShowArchiveConfirm] = useState<boolean>(false);
   const [showPdfModal, setShowPdfModal] = useState<boolean>(false);
@@ -144,6 +188,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
   const [openedGradesArchiveMonth, setOpenedGradesArchiveMonth] = useState<string | null>(null);
   const [isCircularsArchiveFolderView, setIsCircularsArchiveFolderView] = useState<boolean>(false);
   const [openedCircularsArchiveMonth, setOpenedCircularsArchiveMonth] = useState<string | null>(null);
+  const [expandedCircularDayKeys, setExpandedCircularDayKeys] = useState<Record<string, boolean>>({});
+  const [markingCircularId, setMarkingCircularId] = useState<string | null>(null);
   const [answeredQuestionIdsFromGrades, setAnsweredQuestionIdsFromGrades] = useState<Set<string>>(() => new Set());
   const [answeredQuestionIdsFromSubs, setAnsweredQuestionIdsFromSubs] = useState<Set<string>>(() => new Set());
   const [locallyArchivedQuestionIds, setLocallyArchivedQuestionIds] = useState<Record<string, number>>(() => {
@@ -212,6 +258,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
       setIsGradesArchiveFolderView(false);
       setIsCircularsArchiveFolderView(true);
       setOpenedCircularsArchiveMonth(null);
+      setExpandedCircularDayKeys({});
     }
   };
 
@@ -273,7 +320,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                     schoolId: data.schoolId || session.schoolId,
                     createdAt: data.createdAtFormatted || 'الآن',
                     timestamp: typeof data.timestamp === 'number' ? data.timestamp : undefined,
-                    readCount: 1,
+                    readCount: Number(data.readCount || 0),
+                    readByCodes: Array.isArray(data.readByCodes) ? data.readByCodes : [],
+                    readReceipts: Array.isArray(data.readReceipts) ? data.readReceipts : [],
+                    firstReadAt: typeof data.firstReadAt === 'number' ? data.firstReadAt : undefined,
+                    lastReadAt: typeof data.lastReadAt === 'number' ? data.lastReadAt : undefined,
+                    isArchivedByRead: Boolean(data.isArchivedByRead),
+                    archivedAt: typeof data.archivedAt === 'number' ? data.archivedAt : undefined,
                     isRead: false,
                   };
                 })
@@ -282,22 +335,23 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                 );
 
           if (list.length > 0) {
-            // Trigger gentle audio chime alert if a new circular arrived (no duplicate alerts)
+            // Trigger gentle audio chime alert if a new unread circular arrived
             let hasNewCircular = false;
             list.forEach((c) => {
-              if (!playedCircularIdsRef.current.has(c.id)) {
+              if (!isCircularReadByUser(c, session.code) && !playedCircularIdsRef.current.has(c.id)) {
                 playedCircularIdsRef.current.add(c.id);
                 hasNewCircular = true;
               }
             });
-            if (hasNewCircular && playedCircularIdsRef.current.size > list.length) {
+            if (hasNewCircular && playedCircularIdsRef.current.size > 0) {
               playGentleNotificationSound();
             }
 
             setTeacherCirculars((prev) => {
               return list.map((l) => {
                 const match = prev.find((p) => p.id === l.id);
-                return { ...l, isRead: match ? match.isRead : false };
+                const readInFirestore = isCircularReadByUser(l, session.code);
+                return { ...l, isRead: readInFirestore || Boolean(match?.isRead) };
               });
             });
           } else {
@@ -334,12 +388,24 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
               }
             }
 
+            const sgDocs = allDocs
+              .filter(
+                (d: any) =>
+                  (String(d.id || '').startsWith('sg_') || d.recordType === 'monthly_subject_grades') &&
+                  (!d.grade || normalizeGradeCode(d.grade) === normalizeGradeCode(teacherGrade) || d.grade === teacherGrade) &&
+                  (!d.subject || canonicalSubjectForGrading(d.subject) === canonicalSubjectForGrading(teacherSubject))
+              )
+              .map((d: any) => d as MonthlySubjectGradesDoc);
+            setSubjectGradeDocs(sgDocs);
+
             const archives = allDocs
               .filter(
                 (d: any) =>
-                  !d.id.startsWith('meta_') &&
+                  !String(d.id || '').startsWith('meta_') &&
+                  !String(d.id || '').startsWith('sg_') &&
+                  d.recordType !== 'monthly_subject_grades' &&
                   (!d.grade || d.grade === teacherGrade) &&
-                  (!d.subject || d.subject === teacherSubject)
+                  (!d.subject || canonicalSubjectForGrading(d.subject) === canonicalSubjectForGrading(teacherSubject))
               )
               .map((d: any) => d as MonthlyGradebookRecord)
               .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
@@ -351,7 +417,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
       );
     } catch (_) {}
 
-    // 3. Direct Firestore Grades query: where('schoolId','==',currentUser.schoolId), where('class','==',currentUser.class)
+    // 3. Direct Firestore Grades query: where('schoolId','==',currentUser.schoolId)
     let unsubGrades = () => {};
     try {
       if (!currentUser?.schoolId) return;
@@ -365,17 +431,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
           const list = snap.docs.map((d) => ({ ...d.data(), id: d.id } as GradeRecord));
           const cutoff = rolloverTimestampRef.current || 0;
           const normalizedSchool = (currentUser.schoolId || '').trim().toLowerCase();
-          const filteredForClass = list.filter((g) => {
+          const allClassSubjectGrades = list.filter((g) => {
             if ((g.schoolId || '').trim().toLowerCase() !== normalizedSchool) return false;
-            const matchesClass = !g.class && !g.grade ? true : (g.class === teacherClass || g.grade === teacherGrade);
+            const matchesClass = !g.class && !g.grade ? true : (g.class === teacherClass || g.grade === teacherGrade || normalizeGradeCode(g.grade || g.class) === normalizeGradeCode(teacherGrade));
             if (!matchesClass) return false;
             const matchesSubject =
               !g.subject ||
+              canonicalSubjectForGrading(g.subjectName || g.subject) === canonicalSubjectForGrading(teacherSubject) ||
               g.subject === teacherSubject ||
-              g.subjectName === teacherSubject ||
-              g.subject.includes(teacherSubject) ||
-              teacherSubject.includes(g.subject);
-            if (!matchesSubject) return false;
+              g.subjectName === teacherSubject;
+            return matchesSubject;
+          });
+          setRawClassGrades(allClassSubjectGrades);
+
+          const filteredForClass = allClassSubjectGrades.filter((g) => {
             if (cutoff > 0) {
               const ts = (g as any).timestamp || getQuestionTimestamp(g) || 0;
               return ts >= cutoff;
@@ -493,16 +562,27 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
         (snap) => {
           const cutoff = rolloverTimestampRef.current || 0;
           const normalizedSchool = (currentUser.schoolId || '').trim().toLowerCase();
-          const subsList = snap.docs
-            .map((d) => d.data())
+          const allClassSubs = snap.docs
+            .map((d) => ({ ...d.data(), id: d.id } as HomeworkSubmission))
             .filter((sub: any) => (sub.schoolId || '').trim().toLowerCase() === normalizedSchool)
             .filter((sub: any) => {
-              if (cutoff > 0) {
-                const ts = (sub as any).timestamp || getQuestionTimestamp(sub) || 0;
-                return ts >= cutoff;
-              }
-              return true;
+              const matchesClass = !sub.class && !sub.grade ? true : (sub.class === teacherClass || sub.grade === teacherGrade || normalizeGradeCode(sub.grade || sub.class) === normalizeGradeCode(teacherGrade));
+              if (!matchesClass) return false;
+              return (
+                !sub.subject ||
+                canonicalSubjectForGrading(sub.subject) === canonicalSubjectForGrading(teacherSubject) ||
+                sub.subject === teacherSubject
+              );
             });
+          setRawClassSubmissions(allClassSubs);
+
+          const subsList = allClassSubs.filter((sub: any) => {
+            if (cutoff > 0) {
+              const ts = (sub as any).timestamp || getQuestionTimestamp(sub) || 0;
+              return ts >= cutoff;
+            }
+            return true;
+          });
           setAnsweredQuestionIdsFromSubs(
             new Set(
               subsList
@@ -638,7 +718,41 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
     return false;
   });
 
-  const unreadCircularsCount = teacherCirculars.filter((c) => !c.isRead).length;
+  const unreadCircularsCount = teacherCirculars.filter(
+    (c) => !isCircularReadByUser(c, session.code) && !c.isRead
+  ).length;
+
+  const handleMarkTeacherCircularRead = async (anc: Announcement) => {
+    if (!anc?.id || markingCircularId === anc.id) return;
+    setMarkingCircularId(anc.id);
+    const nowMs = Date.now();
+    setTeacherCirculars((prev) =>
+      prev.map((c) =>
+        c.id === anc.id
+          ? {
+              ...c,
+              isRead: true,
+              readByCodes: Array.from(new Set([...(c.readByCodes || []), session.code])),
+              isArchivedByRead: true,
+              lastReadAt: nowMs,
+              archivedAt: c.archivedAt || nowMs,
+            }
+          : c
+      )
+    );
+    try {
+      await appDataService.markCircularAsRead(anc.id, {
+        code: session.code,
+        name: session.name,
+        role: 'teacher',
+        grade: teacherGrade,
+      });
+      setToastMsg('✅ تمت قراءة التعميم ونقله تلقائياً إلى أرشيف التعاميم');
+      setTimeout(() => setToastMsg(null), 3500);
+    } finally {
+      setMarkingCircularId(null);
+    }
+  };
 
   // Question Creation Form State & Pagination
   const [visibleQuestionsCount, setVisibleQuestionsCount] = useState<number>(50);
@@ -691,7 +805,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
   const [dailyQuotaLoading, setDailyQuotaLoading] = useState<boolean>(true);
   const defaultQuestionDistribution = { mcq: 2, trueFalse: 1, fillBlank: 0 };
   const [queuedLessonPages, setQueuedLessonPages] = useState<PreparedLessonPage[]>([]);
-  const [sessionLessonPages, setSessionLessonPages] = useState<PreparedLessonPage[]>([]);
   const [isConvertingPages, setIsConvertingPages] = useState<boolean>(false);
   const [isPreparingQuestions, setIsPreparingQuestions] = useState<boolean>(false);
   const isPreparingQuestionsRef = useRef<boolean>(false);
@@ -717,7 +830,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
   const [isSendingPrepared, setIsSendingPrepared] = useState<boolean>(false);
 
   const lessonCameraInputRef = useRef<HTMLInputElement>(null);
-  const lessonFileInputRef = useRef<HTMLInputElement>(null);
   const lessonAddMoreInputRef = useRef<HTMLInputElement>(null);
   const lessonRegenerateUploadInputRef = useRef<HTMLInputElement>(null);
 
@@ -872,8 +984,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
       const currentKey = getLocalDateKey();
       if (currentKey !== todayDateKey) {
         setTodayDateKey(currentKey);
-        setQueuedLessonPages([]);
-        setSessionLessonPages([]);
+        setQueuedLessonPages((prev) => {
+          wipeLessonPagesFromMemory(prev);
+          return [];
+        });
         setPreparedQuestions([]);
         setLessonFlowError(null);
         setLessonLimitNotice(null);
@@ -991,27 +1105,52 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
         }
       }
 
-      const controller = new AbortController();
-      const fetchTimer = setTimeout(() => controller.abort(), 45000);
-      let res: Response;
-      try {
-        res = await fetch('/api/lesson/prepare-questions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            images: pagesToProcess.slice(0, MAX_LESSON_PAGES).map((p) => ({
-              base64: p.base64,
-              mimeType: p.mimeType,
-            })),
-            grade: teacherGrade,
-            subject: teacherSubject,
-            distribution: defaultQuestionDistribution,
-            previousQuestions: options?.previousQuestionTexts || [],
-          }),
-        });
-      } finally {
-        clearTimeout(fetchTimer);
+      const selectedPages = pagesToProcess.slice(0, MAX_LESSON_PAGES);
+      const combinedLessonText = selectedPages
+        .map((p, idx) =>
+          p.extractedText && p.extractedText.trim().length > 0
+            ? `[${p.sourceLabel || `صفحة ${idx + 1}`}]\n${p.extractedText.trim()}`
+            : ''
+        )
+        .filter(Boolean)
+        .join('\n\n')
+        .slice(0, 18000);
+
+      const imagesToSend = selectedPages
+        .filter((p) => !p.extractedText || p.extractedText.trim().length < 40)
+        .map((p) => ({
+          base64: p.base64,
+          mimeType: p.mimeType,
+        }));
+
+      const payloadBody = JSON.stringify({
+        images: imagesToSend,
+        lessonText: combinedLessonText,
+        grade: teacherGrade,
+        subject: teacherSubject,
+        distribution: defaultQuestionDistribution,
+        previousQuestions: options?.previousQuestionTexts || [],
+      });
+
+      const sendRequest = async () => {
+        const controller = new AbortController();
+        const fetchTimer = setTimeout(() => controller.abort(), 95000);
+        try {
+          return await fetch('/api/lesson/prepare-questions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: payloadBody,
+          });
+        } finally {
+          clearTimeout(fetchTimer);
+        }
+      };
+
+      let res = await sendRequest();
+      if (res.status === 503) {
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        res = await sendRequest();
       }
 
       const data = await res.json().catch(() => ({}));
@@ -1069,16 +1208,27 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
         3500
       ).catch(() => {});
 
-      setSessionLessonPages(pagesToProcess.slice(0, MAX_LESSON_PAGES));
+      // Wipe all lesson page images immediately from memory after questions are prepared (never stored in Firestore)
+      wipeLessonPagesFromMemory(selectedPages);
+      wipeLessonPagesFromMemory(pagesToProcess);
       setPreparedQuestions(formattedDrafts);
       setQueuedLessonPages([]);
       setLessonLimitNotice(null);
     } catch (err: any) {
+      const rawMsg = err instanceof Error ? err.message : String(err || '');
+      const lowerMsg = rawMsg.toLowerCase();
       if (err?.name === 'AbortError') {
         setLessonFlowError('استغرق تجهيز الأسئلة وقتاً أطول من المعتاد، يرجى الضغط على "جهّز الأسئلة الآن" للمحاولة مرة أخرى.');
+      } else if (
+        lowerMsg.includes('failed to fetch') ||
+        lowerMsg.includes('networkerror') ||
+        lowerMsg.includes('load failed') ||
+        lowerMsg.includes('network request failed')
+      ) {
+        setLessonFlowError('انقطع الاتصال بالإنترنت مؤقتاً أثناء الإرسال، تحقق من الشبكة ثم اضغط على "جهّز الأسئلة الآن" للمحاولة مرة أخرى.');
       } else {
         setLessonFlowError(
-          err instanceof Error ? err.message : 'تعذر تجهيز الأسئلة حالياً، يرجى المحاولة مرة أخرى.'
+          rawMsg || 'تعذر تجهيز الأسئلة حالياً، يرجى المحاولة مرة أخرى.'
         );
       }
     } finally {
@@ -1090,15 +1240,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
   const handleRegenerateQuestions = async () => {
     if (isPreparingQuestions || isConvertingPages || preparedQuestions.length === 0) return;
     setLessonFlowError(null);
-    if (sessionLessonPages.length > 0) {
-      await prepareQuestionsFromPages(sessionLessonPages, {
-        isRegenerate: true,
-        previousQuestionTexts: preparedQuestions.map((q) => q.questionText),
-      });
-    } else {
-      // If page was refreshed after generation, allow re-selecting the lesson pages once for this same-day regenerate
-      lessonRegenerateUploadInputRef.current?.click();
-    }
+    // Images are wiped from memory immediately after generation; open camera to capture pages again for regeneration
+    lessonRegenerateUploadInputRef.current?.click();
   };
 
   const handleRegenerateFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1111,7 +1254,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
     try {
       const result = await convertFilesToLessonPages(files, 0);
       if (result.pages.length === 0) {
-        setLessonFlowError('لم يتم العثور على صفحات صالحة في الملف المختار.');
+        setLessonFlowError('لم يتم العثور على صور صالحة، يرجى تصوير صفحات الدرس مرة أخرى.');
         return;
       }
       setIsConvertingPages(false);
@@ -1121,7 +1264,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
       });
     } catch (err) {
       setLessonFlowError(
-        err instanceof Error ? err.message : 'تعذر قراءة الملف المحدد، يرجى المحاولة بملف أو صورة أخرى.'
+        err instanceof Error ? err.message : 'تعذر قراءة الصورة الملتقطة، يرجى إعادة التصوير بوضوح.'
       );
     } finally {
       setIsConvertingPages(false);
@@ -1136,7 +1279,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
       await prepareQuestionsFromPages(queuedLessonPages.slice(0, MAX_LESSON_PAGES));
       return;
     }
-    // Check fast state/local quota synchronously so Android file/camera picker opens directly inside user gesture
+    // Check fast state/local quota synchronously so Android camera picker opens directly inside user gesture
     let localUsed = false;
     try {
       localUsed = localStorage.getItem(localQuotaStorageKey) === '1';
@@ -1169,7 +1312,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
       const mergedPages = [...queuedLessonPages, ...result.pages].slice(0, MAX_LESSON_PAGES);
 
       if (mergedPages.length === 0) {
-        setLessonFlowError('لم يتم العثور على صفحات صالحة في الملف المختار.');
+        setLessonFlowError('لم يتم العثور على صور صالحة، يرجى تصوير صفحات الدرس مرة أخرى.');
         return;
       }
 
@@ -1183,7 +1326,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
       }
     } catch (err) {
       setLessonFlowError(
-        err instanceof Error ? err.message : 'تعذر قراءة الملف المحدد، يرجى المحاولة بملف أو صورة أخرى.'
+        err instanceof Error ? err.message : 'تعذر قراءة الصورة الملتقطة، يرجى إعادة التصوير بوضوح.'
       );
     } finally {
       setIsConvertingPages(false);
@@ -1191,7 +1334,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
   };
 
   const handleRemoveQueuedPage = (pageId: string) => {
-    setQueuedLessonPages((prev) => prev.filter((p) => p.id !== pageId));
+    setQueuedLessonPages((prev) => {
+      const removed = prev.filter((p) => p.id === pageId);
+      wipeLessonPagesFromMemory(removed);
+      return prev.filter((p) => p.id !== pageId);
+    });
     setLessonLimitNotice(null);
   };
 
@@ -1239,7 +1386,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
         options: cleanOptions,
         correctIndex: draft.correctIndex,
         correctOption: draft.correctIndex,
-        points: Number(draft.points) || 5,
+        points: 5,
         teacherName: session.name,
         teacherId: auth.currentUser?.uid || session.code,
         isPublished: true,
@@ -1295,8 +1442,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
       const savedCount = await saveBatchQuestionsToFirestore(preparedQuestions);
 
       setPreparedQuestions([]);
-      setQueuedLessonPages([]);
-      setSessionLessonPages([]);
+      setQueuedLessonPages((prev) => {
+        wipeLessonPagesFromMemory(prev);
+        return [];
+      });
       try {
         localStorage.removeItem(draftStorageKey);
       } catch {
@@ -1318,16 +1467,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
     return (q as any).creationMode === 'manual' || !q.questionKind;
   }).length;
 
-  // 1. Submit New Manual MCQ Question (Only Multiple Choice, Fixed 5 points, Max 5 questions)
+  // 1. Submit New Manual MCQ Question (Multiple Choice, Fixed 5 points, Variable Daily Question Count)
   const handleCreateQuestion = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isPublishingManual) return;
-
-    if (todayManualQuestionsCount >= 5) {
-      setToastMsg('وصلت للحد الأقصى: عدد الأسئلة اليدوية لا يزيد عن 5 أسئلة.');
-      setTimeout(() => setToastMsg(null), 3500);
-      return;
-    }
 
     if (!qText.trim()) {
       setToastMsg('يرجى كتابة نص السؤال.');
@@ -1435,6 +1578,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
           : ACADEMIC_MONTHS[0];
 
       const recordId = `gb_${session.schoolId}_${teacherGrade}_${encodeURIComponent(teacherSubject)}_${encodeURIComponent(activeMonth)}_${new Date().getFullYear()}`;
+      const currentYearVal = new Date().getFullYear();
 
       // Questions of current month to archive
       const currentMonthQuestions = questions.filter((q) => {
@@ -1445,6 +1589,58 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
         return true;
       });
 
+      const sgDocId = buildSubjectGradeDocId(session.schoolId, teacherGrade, teacherSubject, activeMonth, currentYearVal);
+      const sgExisting = subjectGradeDocs.find((d) => d.id === sgDocId);
+      const sgStudentsPayload: Record<string, MonthlySubjectStudentManualScores> = {};
+
+      const archivedRoster: MonthlyGradebookStudent[] = gradeSheetData.map((s) => {
+        const sum = computeStudentSubjectMonthSummary({
+          studentCode: s.code,
+          schoolId: session.schoolId,
+          grade: teacherGrade,
+          subject: teacherSubject,
+          month: activeMonth,
+          allQuestions: questions,
+          allGrades: rawClassGrades,
+          allSubmissions: rawClassSubmissions,
+          archivedGradebooks,
+          subjectGradeDocs,
+        });
+        const ratingInfo = getRatingForMonthScore(
+          sum.monthTotal,
+          sum.isComplete || sum.homeworkGivenCount > 0
+        );
+        sgStudentsPayload[s.code] = {
+          studentCode: s.code,
+          studentName: s.name,
+          oralScore: sum.oralScore,
+          writtenScore: sum.writtenScore,
+          behaviorScore: sum.behaviorScore,
+          updatedAt: now,
+          updatedBy: session.name,
+        };
+        return {
+          code: s.code,
+          name: s.name,
+          phone: s.phone,
+          submissionsCount: sum.deliveryDaysCount,
+          totalEarned: sum.monthTotal,
+          totalPossible: 100,
+          percentage: Math.round(sum.monthTotal),
+          rating: ratingInfo.rating,
+          ratingBadgeColor: ratingInfo.badgeColor,
+          homeworkCorrectCount: sum.homeworkCorrectCount,
+          homeworkGivenCount: sum.homeworkGivenCount,
+          homeworkScore: sum.homeworkScore,
+          deliveryDaysCount: sum.deliveryDaysCount,
+          oralScore: sum.oralScore,
+          writtenScore: sum.writtenScore,
+          behaviorScore: sum.behaviorScore,
+          monthTotal: sum.monthTotal,
+          isComplete: sum.isComplete,
+        };
+      });
+
       const record: MonthlyGradebookRecord = {
         id: recordId,
         schoolId: session.schoolId,
@@ -1453,35 +1649,48 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
         grade: teacherGrade,
         subject: teacherSubject,
         month: activeMonth,
-        year: new Date().getFullYear(),
+        year: currentYearVal,
         archivedAt: nowFormatted,
         timestamp: now,
-        roster: gradeSheetData.map((s) => ({
-          code: s.code,
-          name: s.name,
-          phone: s.phone,
-          submissionsCount: s.submissionsCount,
-          totalEarned: s.totalEarned,
-          totalPossible: s.totalPossible,
-          percentage: s.percentage,
-          rating: s.rating,
-          ratingBadgeColor: s.ratingBadgeColor,
-        })),
+        isClosed: true,
+        principalUnlockedEdit: Boolean(sgExisting?.principalUnlockedEdit),
+        roster: archivedRoster,
         questions: currentMonthQuestions.map((q) => ({
           ...q,
           month: activeMonth,
         })),
-        totalStudents: gradeSheetData.length,
+        totalStudents: archivedRoster.length,
         averagePercentage:
-          gradeSheetData.length > 0
-            ? Math.round(gradeSheetData.reduce((acc, curr) => acc + curr.percentage, 0) / gradeSheetData.length)
+          archivedRoster.length > 0
+            ? Math.round(archivedRoster.reduce((acc, curr) => acc + (curr.monthTotal ?? curr.percentage), 0) / archivedRoster.length)
             : 0,
       };
 
-      // 1. Save archive record in Firestore
+      // 1. Save archive record in Firestore (preserving old monthly records)
       await appDataService.archiveMonthlyGradebook(record);
 
-      // 2. Save rollover metadata in Firestore
+      // 2. Lock sg_* monthly subject grade doc so teacher cannot edit closed month without Principal permission
+      await setDoc(
+        doc(db, 'monthlyGradebooks', sgDocId),
+        cleanFirestorePayload({
+          id: sgDocId,
+          recordType: 'monthly_subject_grades',
+          schoolId: session.schoolId,
+          grade: teacherGrade,
+          subject: canonicalSubjectForGrading(teacherSubject),
+          month: activeMonth,
+          year: currentYearVal,
+          teacherId: session.code,
+          teacherName: session.name,
+          students: { ...(sgExisting?.students || {}), ...sgStudentsPayload },
+          isClosed: true,
+          principalUnlockedEdit: false,
+          updatedAt: now,
+        }),
+        { merge: true }
+      );
+
+      // 3. Save rollover metadata in Firestore
       const metaDocId = `meta_${session.schoolId}_${teacherGrade}_${encodeURIComponent(teacherSubject)}`;
       await setDoc(doc(db, 'monthlyGradebooks', metaDocId), cleanFirestorePayload({
         id: metaDocId,
@@ -1494,13 +1703,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
         updatedAt: now,
       }));
 
-      // 3. Update local states
+      // 4. Update local states
       setActiveMonth(nextMonth);
       setRolloverTimestamp(now);
       rolloverTimestampRef.current = now;
       setSelectedMonthView('active');
       setShowArchiveConfirm(false);
-      setToastMsg(`تم بنجاح ترحيل وأرشفة كشف درجات شهر (${activeMonth})، وبدء كشف درجات نظيف وجديد لشهر (${nextMonth})!`);
+      setToastMsg(`تم بنجاح ترحيل وإغلاق كشف درجات شهر (${activeMonth})، وبدء كشف درجات جديد لشهر (${nextMonth})!`);
       setTimeout(() => setToastMsg(null), 4000);
     } catch (err) {
       console.error('Error during archive & rollover:', err);
@@ -1511,20 +1720,21 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
     }
   };
 
-  // Export Grade Sheet
-  const handleExportCSV = () => {
+  // Export Grade Sheet (4 Components + Month Total /100 + Term Outcome /20)
+  const handleExportCSV = (customRoster?: GradeSheetRosterItem[], customMonthLabel?: string) => {
     const isViewingArchive = selectedMonthView !== 'active';
     const selectedArchive = isViewingArchive
       ? archivedGradebooks.find((a) => a.id === selectedMonthView)
       : null;
-    const rosterToExport = selectedArchive ? selectedArchive.roster : gradeSheetData;
-    const monthLabel = isViewingArchive ? (selectedArchive?.month || 'مؤرشف') : activeMonth;
+    const rosterToExport: GradeSheetRosterItem[] =
+      customRoster || (selectedArchive ? selectedArchive.roster : gradeSheetData);
+    const monthLabel = customMonthLabel || (isViewingArchive ? (selectedArchive?.month || 'مؤرشف') : activeMonth);
 
-    const headers = 'كود الطالب,اسم الطالب,الشهر,رقم الهاتف,عدد التسليمات,الدرجة الإجمالية,النسبة المئوية,التقدير\n';
+    const headers = 'كود الطالب,اسم الطالب,الشهر,الواجب (صح/معطى),درجة الواجب (/20),أيام التسليم (معلومة فقط),الشفهي (/20),التحريري (/40),السلوك (/20),مجموع الشهر (/100),المحصلة (/20),التقدير\n';
     const rows = rosterToExport
       .map(
         (s) =>
-          `${s.code},${s.name},${monthLabel},${s.phone || '—'},${s.submissionsCount},${s.totalEarned}/${s.totalPossible},${s.percentage}%,${s.rating}`
+          `${s.code},${s.name},${monthLabel},${s.homeworkCorrectCount ?? 0}/${s.homeworkGivenCount ?? 0},${s.homeworkScore ?? 0},${s.deliveryDaysCount ?? s.submissionsCount},${s.oralScore ?? 'لم يرصد'},${s.writtenScore ?? 'لم يرصد'},${s.behaviorScore ?? 'لم يرصد'},${s.monthTotal ?? s.totalEarned},${s.termOutcomeText || 'بانتظار اكتمال 3 شهور'},${s.rating}`
       )
       .join('\n');
 
@@ -1557,14 +1767,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
     ? archivedGradebooks.find((a) => a.id === selectedMonthView)
     : null;
   const displayedRoster = selectedArchive ? selectedArchive.roster : gradeSheetData;
-  const teacherGradeLabel =
-    teacherGrade === '8'
-      ? 'الصف الثامن الأساسي'
-      : teacherGrade === '7'
-      ? 'الصف السابع الأساسي'
-      : teacherGrade === '9'
-      ? 'الصف التاسع الأساسي'
-      : `الصف ${teacherGrade}`;
+  const teacherGradeLabel = getGradeLabelAr(teacherGrade);
 
   return (
     <div className="min-h-dvh bg-[#EDF0F5]">
@@ -1589,6 +1792,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                 <span>المادة: <strong className="text-[#1A3A5F] font-black">{teacherSubject}</strong></span>
                 <span>الصف: <strong className="text-[#1A3A5F] font-black">{getGradeOrdinalAr(teacherGrade)}</strong></span>
                 <span className="text-[#1F5AAA] font-extrabold">{formatArabicSchoolName(session.schoolName, session.schoolId)}</span>
+                <span className="px-2 py-0.5 rounded-lg bg-white/80 text-[#1A3A5F] border border-[#DCE7F3] text-[11px] font-black">{ACADEMIC_YEAR_FULL_AR}</span>
               </div>
             </div>
           </div>
@@ -1621,7 +1825,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                 setActiveTab('announcements');
                 setIsCircularsArchiveFolderView(false);
                 setOpenedCircularsArchiveMonth(null);
-                setTeacherCirculars((prev) => prev.map((c) => ({ ...c, isRead: true })));
               }}
               className="relative p-2.5 rounded-2xl bg-[#1F5AAA] hover:bg-[#194B91] text-white border border-[#194B91] shadow-sm transition cursor-pointer flex items-center gap-2"
               title="تعاميم وتوجيهات الإدارة المدرسية"
@@ -1722,7 +1925,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                         أرشيف الأسئلة ({combinedArchived.length})
                       </h3>
                       <p className="text-xs text-slate-600 font-semibold mt-0.5">
-                        الأسئلة المؤرشفة منظمة في مجلدات الشهور ومطوية حسب تاريخ الإنشاء
+                        الأسئلة المؤرشفة منظمة في مجلدات الشهور ومطوية حسب تاريخ الإنشاء • {getGradeLabelAr(teacherGrade)} • {ACADEMIC_YEAR_FULL_AR}
                       </p>
                     </div>
                   </div>
@@ -1866,7 +2069,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                                           <div>
                                             <div className="flex items-center justify-between gap-2 mb-2 text-[11px] font-bold text-[#5C7085]">
                                               <span>
-                                                الصف {q.grade === '9' ? 'التاسع' : q.grade === '8' ? 'الثامن' : 'السابع'} • {q.subject}
+                                                {getGradeLabelAr(q.grade || teacherGrade)} • {q.subject}
                                               </span>
                                               <span className="text-[#1A3A5F] font-black tabular-nums">
                                                 {q.questionKind ? QUESTION_KIND_LABELS[q.questionKind] : 'سؤال موضوعي'} • {q.points || 5} درجات
@@ -2019,7 +2222,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                 </div>
               </div>
 
-              {/* Hidden file inputs */}
+              {/* Hidden camera-only inputs */}
               <input
                 ref={lessonCameraInputRef}
                 type="file"
@@ -2029,31 +2232,23 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                 onChange={handleLessonFilesSelected}
               />
               <input
-                ref={lessonFileInputRef}
-                type="file"
-                accept="image/*,.pdf,.docx"
-                multiple
-                className="hidden"
-                onChange={handleLessonFilesSelected}
-              />
-              <input
                 ref={lessonAddMoreInputRef}
                 type="file"
-                accept="image/*,.pdf,.docx"
-                multiple
+                accept="image/*"
+                capture="environment"
                 className="hidden"
                 onChange={handleLessonFilesSelected}
               />
               <input
                 ref={lessonRegenerateUploadInputRef}
                 type="file"
-                accept="image/*,.pdf,.docx"
-                multiple
+                accept="image/*"
+                capture="environment"
                 className="hidden"
                 onChange={handleRegenerateFilesSelected}
               />
 
-              {/* Primary Action Buttons: تصوير درس & رفع ملف */}
+              {/* Primary Action Button: تصوير درس بالكاميرا فقط */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
                 <div>
                   <h3 className="font-black text-base text-[#1A3A5F] flex items-center gap-2">
@@ -2061,7 +2256,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                     تجهيز أسئلة الدرس مباشرة
                   </h3>
                   <p className="text-xs text-slate-600 font-semibold mt-0.5">
-                    صوّر صفحات الدرس أو ارفع ملف (صورة، PDF، Word) بحد أقصى 5 صفحات لتجهيز 3 أسئلة جاهزة
+                    صوّر صفحات الدرس بالكاميرا مباشرة بحد أقصى 5 صفحات — ولأسرع معالجة يُفضّل 1 إلى 3 صفحات واضحة
                   </p>
                 </div>
 
@@ -2079,21 +2274,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                   >
                     <Camera className="w-4 h-4" />
                     <span>تصوير درس</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    aria-disabled={dailyQuotaUsed}
-                    onClick={() => handleTriggerLessonUpload(lessonFileInputRef)}
-                    disabled={isConvertingPages || isPreparingQuestions || queuedLessonPages.length >= MAX_LESSON_PAGES}
-                    className={`px-4 py-2.5 rounded-xl text-xs font-black flex items-center gap-2 transition shadow-sm border ${
-                      dailyQuotaUsed || isConvertingPages || isPreparingQuestions || queuedLessonPages.length >= MAX_LESSON_PAGES
-                        ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
-                        : 'bg-white hover:bg-[#EEF5FC] text-[#1A3A5F] border-[#9BBEDF] cursor-pointer'
-                    }`}
-                  >
-                    <Upload className="w-4 h-4 text-[#1F5AAA]" />
-                    <span>رفع ملف</span>
                   </button>
                 </div>
               </div>
@@ -2141,7 +2321,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                     <button
                       type="button"
                       onClick={() => {
-                        setQueuedLessonPages([]);
+                        setQueuedLessonPages((prev) => {
+                          wipeLessonPagesFromMemory(prev);
+                          return [];
+                        });
                         setLessonLimitNotice(null);
                       }}
                       className="text-[11px] font-bold text-rose-600 hover:text-rose-800 cursor-pointer"
@@ -2183,7 +2366,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                   <div className="bg-white rounded-xl p-4 border border-[#DCE7F3] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <p className="text-sm font-black text-[#1A3A5F]">
                       {queuedLessonPages.length < MAX_LESSON_PAGES
-                        ? 'هل لديك صورة أخرى أو ملف آخر لنفس الدرس؟'
+                        ? 'هل لديك صورة أخرى لنفس الدرس؟'
                         : 'تم إرفاق 5 صفحات (الحد الأقصى للدرس)، يمكنك التجهيز الآن:'}
                     </p>
                     <div className="flex flex-wrap items-center gap-2.5">
@@ -2260,22 +2443,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                             </span>
                           </div>
                           <div className="flex items-center gap-3">
-                            <div className="flex items-center gap-1.5">
-                              <label className="text-[11px] font-bold text-slate-600">الدرجة:</label>
-                              <input
-                                type="number"
-                                min={1}
-                                max={50}
-                                value={draft.points}
-                                onChange={(e) =>
-                                  handleUpdateDraftQuestion(draft.id, (prev) => ({
-                                    ...prev,
-                                    points: Math.max(1, Number(e.target.value) || 5),
-                                  }))
-                                }
-                                className="w-16 px-2 py-1 text-xs rounded-lg border border-[#DCE7F3] font-bold text-center text-[#1A3A5F]"
-                              />
-                            </div>
+                            <span className="px-2.5 py-1 rounded-lg bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2] text-[11px] font-black">
+                              5 درجات (صح = 5 / خطأ = 0)
+                            </span>
                             <button
                               type="button"
                               onClick={() => handleDeleteDraftQuestion(draft.id)}
@@ -2384,21 +2554,15 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                     إضافة سؤال يدوي جديد لشهر ({activeMonth})
                   </h3>
                   <p className="text-xs text-slate-600 font-semibold mt-0.5">
-                    سؤال تفاعلي باختيار من متعدد • الدرجة: 5 درجات لكل سؤال • الحد الأقصى: 5 أسئلة ({todayManualQuestionsCount} / 5)
+                    سؤال تفاعلي باختيار من متعدد • الدرجة: 5 للصح / 0 للخطأ فقط • عدد الأسئلة اليومي متغير (أسئلة اليوم: {todayManualQuestionsCount})
                   </p>
                 </div>
                 <span className="text-xs font-bold text-[#1F5AAA] tabular-nums">
-                  {todayManualQuestionsCount} / 5 أسئلة
+                  {todayManualQuestionsCount} سؤال اليوم
                 </span>
               </div>
 
-              {todayManualQuestionsCount >= 5 ? (
-                <div className="p-4 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs font-black flex items-center gap-2">
-                  <AlertCircle className="w-5 h-5 text-amber-600 shrink-0" />
-                  <span>وصلت للحد الأقصى: عدد الأسئلة اليدوية اليوم لا يزيد عن 5 أسئلة.</span>
-                </div>
-              ) : (
-                <form onSubmit={handleCreateQuestion} className="space-y-4">
+              <form onSubmit={handleCreateQuestion} className="space-y-4">
                   <div>
                     <label className="block text-xs font-bold text-[#1A3A5F] mb-1">نص السؤال:</label>
                     <textarea
@@ -2490,7 +2654,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                     </button>
                   </div>
                 </form>
-              )}
             </div>
           )}
 
@@ -2562,7 +2725,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                       <div>
                         <div className="flex items-center justify-between mb-2">
                           <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2]">
-                            الصف {q.grade === '9' ? 'التاسع' : q.grade === '8' ? 'الثامن' : 'السابع'} • {q.subject}
+                            {getGradeLabelAr(q.grade || teacherGrade)} • {q.subject}
                           </span>
                           <div className="flex items-center gap-1.5">
                             <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full border bg-purple-50 text-purple-800 border-purple-200">
@@ -2647,7 +2810,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
               <div>
                 <h3 className="font-black text-base text-[#1A3A5F]">أرشيف كشوفات الدرجات</h3>
                 <p className="text-xs text-slate-600 font-semibold mt-0.5">
-                  اختر مجلد الشهر لاستعراض كشف الدرجات المؤرشف وتنزيله بصيغة PDF
+                  اختر مجلد الشهر لاستعراض كشف الدرجات المؤرشف وتنزيله بصيغة PDF • {getGradeLabelAr(teacherGrade)} • {ACADEMIC_YEAR_FULL_AR}
                 </p>
               </div>
             </div>
@@ -2710,7 +2873,305 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
         </div>
       )}
 
-      {activeTab === 'gradebook' && (!isGradesArchiveFolderView || (openedGradesArchiveMonth && archivedGradebooks.some((a) => a.month === openedGradesArchiveMonth))) && (
+      {activeTab === 'gradebook' && (!isGradesArchiveFolderView || (openedGradesArchiveMonth && archivedGradebooks.some((a) => a.month === openedGradesArchiveMonth))) && (() => {
+        const focusedMonthName =
+          isViewingArchive && selectedArchive ? selectedArchive.month : activeMonth;
+        const focusedYearVal =
+          isViewingArchive && selectedArchive?.year ? selectedArchive.year : new Date().getFullYear();
+        const sgDocId = buildSubjectGradeDocId(
+          teacherSchoolId,
+          teacherGrade,
+          teacherSubject,
+          focusedMonthName,
+          focusedYearVal
+        );
+        const sgDoc = subjectGradeDocs.find((d) => d.id === sgDocId);
+        const monthGbArchive =
+          selectedArchive || archivedGradebooks.find((a) => a.month === focusedMonthName) || null;
+        const isMonthClosed = Boolean(sgDoc?.isClosed || monthGbArchive || isViewingArchive);
+        const hasPrincipalUnlock = Boolean(sgDoc?.principalUnlockedEdit);
+        const canEditMonth = !isMonthClosed || hasPrincipalUnlock;
+        const activeTermDef =
+          TERM_DEFINITIONS.find((t) => t.id === selectedTermId) ||
+          resolveTermDefinitionForMonth(focusedMonthName);
+
+        // Build complete student list for this school & grade
+        const rosterMap = new Map<string, { code: string; name: string; phone?: string }>();
+        authService
+          .getRegisteredCodes()
+          .filter(
+            (c) =>
+              c.role === 'student' &&
+              (c.schoolId || '').trim().toLowerCase() === teacherSchoolId.trim().toLowerCase() &&
+              (!c.grade || normalizeGradeCode(c.grade) === normalizeGradeCode(teacherGrade) || c.grade === teacherGrade || (c as any).class === teacherClass)
+          )
+          .forEach((st) => {
+            rosterMap.set(st.code, {
+              code: st.code,
+              name: st.assignedToName || (st as any).name || st.code,
+              phone: st.phone,
+            });
+          });
+        displayedRoster.forEach((st) => {
+          if (!rosterMap.has(st.code)) {
+            rosterMap.set(st.code, { code: st.code, name: st.name, phone: st.phone });
+          }
+        });
+
+        const baseStudents = Array.from(rosterMap.values());
+
+        // Compute summary & 3-month term outcome for every student
+        const enrichedRoster = baseStudents.map((st) => {
+          const summary = computeStudentSubjectMonthSummary({
+            studentCode: st.code,
+            schoolId: teacherSchoolId,
+            grade: teacherGrade,
+            subject: teacherSubject,
+            month: focusedMonthName,
+            allQuestions: questions,
+            allGrades: rawClassGrades,
+            allSubmissions: rawClassSubmissions,
+            archivedGradebooks,
+            subjectGradeDocs,
+          });
+
+          const termMonths = activeTermDef.months.map((mName) =>
+            computeStudentSubjectMonthSummary({
+              studentCode: st.code,
+              schoolId: teacherSchoolId,
+              grade: teacherGrade,
+              subject: teacherSubject,
+              month: mName,
+              allQuestions: questions,
+              allGrades: rawClassGrades,
+              allSubmissions: rawClassSubmissions,
+              archivedGradebooks,
+              subjectGradeDocs,
+            })
+          );
+          const termOutcome = calculateTermOutcome(termMonths);
+
+          // Live preview when teacher types valid manual scores
+          const draft = draftMonthKey === `${sgDocId}` ? manualScoresDraft[st.code] : undefined;
+          const oralCheck = draft ? validateMonthlyComponentScore('oral', draft.oral) : null;
+          const writtenCheck = draft ? validateMonthlyComponentScore('written', draft.written) : null;
+          const behCheck = draft ? validateMonthlyComponentScore('behavior', draft.behavior) : null;
+
+          const effectiveOral = draft
+            ? (oralCheck?.valid ? oralCheck.value : summary.oralScore)
+            : summary.oralScore;
+          const effectiveWritten = draft
+            ? (writtenCheck?.valid ? writtenCheck.value : summary.writtenScore)
+            : summary.writtenScore;
+          const effectiveBehavior = draft
+            ? (behCheck?.valid ? behCheck.value : summary.behaviorScore)
+            : summary.behaviorScore;
+
+          const effectiveTotal = Math.min(
+            100,
+            roundToOneDecimal(
+              summary.homeworkScore +
+                (effectiveOral ?? 0) +
+                (effectiveWritten ?? 0) +
+                (effectiveBehavior ?? 0)
+            )
+          );
+          const hasAnyData =
+            summary.homeworkGivenCount > 0 ||
+            effectiveOral !== null ||
+            effectiveWritten !== null ||
+            effectiveBehavior !== null;
+          const ratingInfo = getRatingForMonthScore(effectiveTotal, hasAnyData);
+
+          const pdfItem: GradeSheetRosterItem = {
+            code: st.code,
+            name: st.name,
+            phone: st.phone,
+            submissionsCount: summary.deliveryDaysCount,
+            totalEarned: effectiveTotal,
+            totalPossible: 100,
+            percentage: Math.round(effectiveTotal),
+            rating: ratingInfo.rating,
+            ratingBadgeColor: ratingInfo.badgeColor,
+            homeworkCorrectCount: summary.homeworkCorrectCount,
+            homeworkGivenCount: summary.homeworkGivenCount,
+            homeworkScore: summary.homeworkScore,
+            deliveryDaysCount: summary.deliveryDaysCount,
+            oralScore: effectiveOral,
+            writtenScore: effectiveWritten,
+            behaviorScore: effectiveBehavior,
+            monthTotal: effectiveTotal,
+            termOutcomeText: termOutcome.displayText,
+          };
+
+          return {
+            st,
+            summary,
+            termMonths,
+            termOutcome,
+            effectiveOral,
+            effectiveWritten,
+            effectiveBehavior,
+            effectiveTotal,
+            ratingInfo,
+            pdfItem,
+          };
+        });
+
+        const getDraftField = (studentCode: string, field: 'oral' | 'written' | 'behavior', savedVal: number | null) => {
+          if (draftMonthKey === sgDocId && manualScoresDraft[studentCode]?.[field] !== undefined) {
+            return manualScoresDraft[studentCode][field];
+          }
+          return savedVal !== null && savedVal !== undefined ? String(savedVal) : '';
+        };
+
+        const handleDraftFieldChange = (
+          studentCode: string,
+          field: 'oral' | 'written' | 'behavior',
+          val: string
+        ) => {
+          if (!canEditMonth) {
+            setGradeInputError('الشهر مغلق ومؤرشف — التعديل مسموح فقط بصلاحية مدير المدرسة.');
+            return;
+          }
+          const check = validateMonthlyComponentScore(field, val);
+          if (!check.valid && check.error) {
+            setGradeInputError(check.error);
+          } else {
+            setGradeInputError(null);
+          }
+          setDraftMonthKey(sgDocId);
+          setManualScoresDraft((prev) => {
+            const targetRow = enrichedRoster.find((r) => r.st.code === studentCode);
+            const cur = prev[studentCode] || {
+              oral: targetRow?.summary.oralScore !== null && targetRow?.summary.oralScore !== undefined ? String(targetRow.summary.oralScore) : '',
+              written: targetRow?.summary.writtenScore !== null && targetRow?.summary.writtenScore !== undefined ? String(targetRow.summary.writtenScore) : '',
+              behavior: targetRow?.summary.behaviorScore !== null && targetRow?.summary.behaviorScore !== undefined ? String(targetRow.summary.behaviorScore) : '',
+            };
+            return {
+              ...prev,
+              [studentCode]: {
+                ...cur,
+                [field]: val,
+              },
+            };
+          });
+        };
+
+        const handleSaveManualScores = async () => {
+          if (!canEditMonth) {
+            setGradeInputError('الشهر مغلق ومؤرشف — لا يمكن الحفظ إلا بصلاحية مدير المدرسة.');
+            return;
+          }
+          setGradeInputError(null);
+
+          const studentsPayload: Record<string, MonthlySubjectStudentManualScores> = {};
+          for (const row of enrichedRoster) {
+            const oralRaw = getDraftField(row.st.code, 'oral', row.summary.oralScore);
+            const writtenRaw = getDraftField(row.st.code, 'written', row.summary.writtenScore);
+            const behRaw = getDraftField(row.st.code, 'behavior', row.summary.behaviorScore);
+
+            const oralChk = validateMonthlyComponentScore('oral', oralRaw);
+            if (!oralChk.valid) {
+              setGradeInputError(`${row.st.name}: ${oralChk.error}`);
+              return;
+            }
+            const writtenChk = validateMonthlyComponentScore('written', writtenRaw);
+            if (!writtenChk.valid) {
+              setGradeInputError(`${row.st.name}: ${writtenChk.error}`);
+              return;
+            }
+            const behChk = validateMonthlyComponentScore('behavior', behRaw);
+            if (!behChk.valid) {
+              setGradeInputError(`${row.st.name}: ${behChk.error}`);
+              return;
+            }
+
+            studentsPayload[row.st.code] = {
+              studentCode: row.st.code,
+              studentName: row.st.name,
+              oralScore: oralChk.value,
+              writtenScore: writtenChk.value,
+              behaviorScore: behChk.value,
+              updatedAt: Date.now(),
+              updatedBy: session.name,
+            };
+          }
+
+          setIsSavingManualGrades(true);
+          try {
+            let archiveRecordToSync: MonthlyGradebookRecord | null = null;
+            if (monthGbArchive) {
+              archiveRecordToSync = {
+                ...monthGbArchive,
+                roster: enrichedRoster.map((r) => {
+                  const p = studentsPayload[r.st.code];
+                  const tot = Math.min(
+                    100,
+                    roundToOneDecimal(
+                      r.summary.homeworkScore +
+                        (p?.oralScore ?? 0) +
+                        (p?.writtenScore ?? 0) +
+                        (p?.behaviorScore ?? 0)
+                    )
+                  );
+                  const rInfo = getRatingForMonthScore(
+                    tot,
+                    r.summary.homeworkGivenCount > 0 || p?.oralScore !== null || p?.writtenScore !== null || p?.behaviorScore !== null
+                  );
+                  return {
+                    code: r.st.code,
+                    name: r.st.name,
+                    phone: r.st.phone,
+                    submissionsCount: r.summary.deliveryDaysCount,
+                    totalEarned: tot,
+                    totalPossible: 100,
+                    percentage: Math.round(tot),
+                    rating: rInfo.rating,
+                    ratingBadgeColor: rInfo.badgeColor,
+                    homeworkCorrectCount: r.summary.homeworkCorrectCount,
+                    homeworkGivenCount: r.summary.homeworkGivenCount,
+                    homeworkScore: r.summary.homeworkScore,
+                    deliveryDaysCount: r.summary.deliveryDaysCount,
+                    oralScore: p?.oralScore ?? null,
+                    writtenScore: p?.writtenScore ?? null,
+                    behaviorScore: p?.behaviorScore ?? null,
+                    monthTotal: tot,
+                    isComplete: p?.oralScore !== null && p?.writtenScore !== null && p?.behaviorScore !== null,
+                  };
+                }),
+              };
+            }
+
+            await appDataService.saveMonthlySubjectManualGrades({
+              docId: sgDocId,
+              schoolId: teacherSchoolId,
+              grade: teacherGrade,
+              subject: canonicalSubjectForGrading(teacherSubject),
+              month: focusedMonthName,
+              year: focusedYearVal,
+              teacherId: session.code,
+              teacherName: session.name,
+              students: studentsPayload,
+              isClosed: isMonthClosed,
+              principalUnlockedEdit: hasPrincipalUnlock,
+              archiveRecordToSync,
+            });
+            setToastMsg(`✅ تم حفظ درجات شهر (${focusedMonthName}) بنجاح!`);
+            setTimeout(() => setToastMsg(null), 3500);
+          } catch (err: any) {
+            setGradeInputError(err?.message || 'تعذر حفظ الدرجات، تأكد من صلاحية التعديل والحدود.');
+          } finally {
+            setIsSavingManualGrades(false);
+          }
+        };
+
+        const showHwCol = selectedComponentTab === 'all' || selectedComponentTab === 'homework';
+        const showOralCol = selectedComponentTab === 'all' || selectedComponentTab === 'oral';
+        const showWrittenCol = selectedComponentTab === 'all' || selectedComponentTab === 'written';
+        const showBehaviorCol = selectedComponentTab === 'all' || selectedComponentTab === 'behavior';
+
+        return (
         <div className="bg-white rounded-2xl p-6 shadow-sm border border-[#DCE7F3] space-y-4">
           {isGradesArchiveFolderView && openedGradesArchiveMonth && (
             <div className="bg-[#F4F8FC] border border-[#DCE7F3] rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -2733,14 +3194,15 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
               </button>
             </div>
           )}
+
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-200 pb-4">
             <div>
               <h3 className="font-black text-base text-[#1A3A5F] flex items-center gap-2">
                 <Award className="w-5 h-5 text-[#1F5AAA]" />
-                كشف درجات طلابي ({formatArabicSchoolName(session.schoolName, session.schoolId)} - {['1','2','3','4','5','6','7','8','9','10','11','12'].includes(String(teacherGrade)) ? (teacherGrade === '8' ? 'الصف الثامن' : teacherGrade === '7' ? 'الصف السابع' : teacherGrade === '9' ? 'الصف التاسع' : `الصف ${teacherGrade}`) : `الصف ${teacherGrade}`})
+                كشف درجات طلابي ({formatArabicSchoolName(session.schoolName, session.schoolId)} - {getGradeLabelAr(teacherGrade)})
               </h3>
               <p className="text-xs text-slate-600 font-semibold mt-0.5">
-                رصد ومتابعة درجات مادة {session.subject || 'العلوم'} مع أرشفة وترحيل شهري مستقل وبدء كشوفات نظيفة
+                مادة {canonicalSubjectForGrading(teacherSubject)} • 4 تبويبات فقط: واجب (20) + شفهي (20) + تحريري (40) + سلوك (20) = 100 • {ACADEMIC_YEAR_FULL_AR}
               </p>
             </div>
 
@@ -2751,7 +3213,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                 <span className="text-xs font-bold text-[#1A3A5F]">الشهر:</span>
                 <select
                   value={selectedMonthView}
-                  onChange={(e) => setSelectedMonthView(e.target.value)}
+                  onChange={(e) => {
+                    setSelectedMonthView(e.target.value);
+                    setGradeInputError(null);
+                  }}
                   className="bg-white px-2.5 py-1 rounded-lg border border-[#DCE7F3] text-xs font-bold text-[#1A3A5F] focus:outline-[#1F5AAA] cursor-pointer"
                 >
                   <option value="active">الشهر الحالي: {activeMonth} (نشط / حي)</option>
@@ -2773,49 +3238,155 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                   type="button"
                   onClick={() => setShowArchiveConfirm(true)}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#1F5AAA] hover:bg-[#194B91] text-white text-xs font-black transition shadow-sm cursor-pointer border border-[#194B91]"
-                  title="أرشفة درجات الشهر الحالي وترحيلها وبدء كشف جديد للشهر القادم"
+                  title="إغلاق وأرشفة درجات الشهر الحالي وترحيلها لبدء شهر جديد"
                 >
                   <Archive className="w-3.5 h-3.5" />
-                  <span>أرشفة وترحيل شهر ({activeMonth})</span>
+                  <span>أرشفة وإغلاق شهر ({activeMonth})</span>
                 </button>
               )}
-
             </div>
           </div>
 
-          {/* Archived Month Notice Banner */}
-          {isViewingArchive && selectedArchive && (
-            <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950 shadow-sm">
+          {/* View Mode Switcher: Monthly 4-Tab Entry vs 3-Month Term Table */}
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[#F4F8FC] p-2.5 rounded-xl border border-[#DCE7F3]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setGradebookViewMode('monthly_4tabs')}
+                className={`px-3.5 py-2 rounded-xl text-xs font-black transition cursor-pointer ${
+                  gradebookViewMode === 'monthly_4tabs'
+                    ? 'bg-[#1F5AAA] text-white shadow-xs'
+                    : 'bg-white text-[#1A3A5F] border border-[#DCE7F3] hover:bg-[#EEF5FC]'
+                }`}
+              >
+                رصد درجات الشهر ({focusedMonthName})
+              </button>
+              <button
+                type="button"
+                onClick={() => setGradebookViewMode('term_3months')}
+                className={`px-3.5 py-2 rounded-xl text-xs font-black transition cursor-pointer ${
+                  gradebookViewMode === 'term_3months'
+                    ? 'bg-[#1F5AAA] text-white shadow-xs'
+                    : 'bg-white text-[#1A3A5F] border border-[#DCE7F3] hover:bg-[#EEF5FC]'
+                }`}
+              >
+                كشف المادة (جدول الـ 3 شهور والمحصلة)
+              </button>
+            </div>
+
+            {gradebookViewMode === 'monthly_4tabs' ? (
+              <div className="flex flex-wrap items-center gap-1">
+                {(
+                  [
+                    { id: 'all', label: 'الكل (100)' },
+                    { id: 'homework', label: '1. واجب (20)' },
+                    { id: 'oral', label: '2. شفهي (20)' },
+                    { id: 'written', label: '3. تحريري (40)' },
+                    { id: 'behavior', label: '4. سلوك (20)' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setSelectedComponentTab(tab.id)}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-black transition cursor-pointer border ${
+                      selectedComponentTab === tab.id
+                        ? 'bg-[#1A3A5F] text-white border-[#1A3A5F]'
+                        : 'bg-white text-[#1A3A5F] border-[#DCE7F3] hover:bg-[#EEF5FC]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-1">
+                {TERM_DEFINITIONS.map((term) => (
+                  <button
+                    key={term.id}
+                    type="button"
+                    onClick={() => setSelectedTermId(term.id)}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-black transition cursor-pointer border ${
+                      activeTermDef.id === term.id
+                        ? 'bg-[#1A3A5F] text-white border-[#1A3A5F]'
+                        : 'bg-white text-[#1A3A5F] border-[#DCE7F3] hover:bg-[#EEF5FC]'
+                    }`}
+                  >
+                    {term.outcomeLabel} ({term.months.join(' - ')})
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Closed-Month Lock / Principal Unlock Status Banner */}
+          {isMonthClosed && !hasPrincipalUnlock && (
+            <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950 shadow-2xs">
               <div className="flex items-center gap-2">
-                <History className="w-4 h-4 text-amber-700" />
+                <Lock className="w-4 h-4 text-amber-700 shrink-0" />
                 <span>
-                  أنت تستعرض <strong>كشف درجات مؤرشف ومعتمد لشهر ({selectedArchive.month})</strong> — رُحّل وأُرشِف بتاريخ <strong>{selectedArchive.archivedAt}</strong> — متوسط الصف: <strong>{selectedArchive.averagePercentage}%</strong> ({selectedArchive.totalStudents} طالب)
+                  شهر <strong>({focusedMonthName})</strong> مغلق ومؤرشف — <strong>لا يُسمح بتعديل درجات الشهر المغلق إلا بصلاحية مدير المدرسة</strong>.
                 </span>
               </div>
-              <button
-                onClick={() => {
-                  setIsGradesArchiveFolderView(false);
-                  setOpenedGradesArchiveMonth(null);
-                  setSelectedMonthView('active');
-                }}
-                className="px-3 py-1 bg-white hover:bg-amber-100 text-amber-950 border border-amber-300 rounded-lg text-xs font-bold transition cursor-pointer"
-              >
-                العودة للكشف النشط ({activeMonth})
-              </button>
+              {isViewingArchive && (
+                <button
+                  onClick={() => {
+                    setIsGradesArchiveFolderView(false);
+                    setOpenedGradesArchiveMonth(null);
+                    setSelectedMonthView('active');
+                  }}
+                  className="px-3 py-1 bg-white hover:bg-amber-100 text-amber-950 border border-amber-300 rounded-lg text-xs font-bold transition cursor-pointer"
+                >
+                  العودة للشهر النشط ({activeMonth})
+                </button>
+              )}
             </div>
           )}
 
-          {/* PDF Export & Table Scroll Controls Row */}
+          {isMonthClosed && hasPrincipalUnlock && (
+            <div className="bg-emerald-50 border border-emerald-300 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950 shadow-2xs">
+              <div className="flex items-center gap-2">
+                <Unlock className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>
+                  تم فتح التعديل لشهر <strong>({focusedMonthName})</strong> بصلاحية مدير المدرسة ({sgDoc?.unlockedBy || 'المدير'}) — يمكنك تعديل الدرجات اليدوية ثم حفظها.
+                </span>
+              </div>
+              <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+            </div>
+          )}
+
+          {/* Validation Error Banner */}
+          {gradeInputError && (
+            <div className="bg-rose-50 border border-rose-300 rounded-xl p-3 flex items-center gap-2 text-xs font-black text-rose-900">
+              <AlertCircle className="w-4 h-4 text-rose-700 shrink-0" />
+              <span>{gradeInputError}</span>
+            </div>
+          )}
+
+          {/* PDF Export, CSV Export, Save Manual Grades & Scroll Controls */}
           <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
             <div className="flex items-center gap-2 flex-wrap">
               <h4 className="text-sm sm:text-base font-black text-[#1A3A5F]">
-                جدول كشف الدرجات
+                {gradebookViewMode === 'monthly_4tabs'
+                  ? `جدول درجات شهر (${focusedMonthName})`
+                  : `كشف ${canonicalSubjectForGrading(teacherSubject)} — ${activeTermDef.label}`}
               </h4>
               <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2]">
-                {displayedRoster.length} طلاب
+                {enrichedRoster.length} طلاب
               </span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              {gradebookViewMode === 'monthly_4tabs' && (
+                <button
+                  type="button"
+                  onClick={handleSaveManualScores}
+                  disabled={!canEditMonth || isSavingManualGrades}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-black transition shadow-sm cursor-pointer border border-emerald-700"
+                >
+                  {isSavingManualGrades ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                  <span>{isSavingManualGrades ? 'جارٍ الحفظ...' : 'حفظ الدرجات الشهرية'}</span>
+                </button>
+              )}
               <div className="flex items-center gap-1">
                 <button
                   type="button"
@@ -2836,6 +3407,14 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
               </div>
               <button
                 type="button"
+                onClick={() => handleExportCSV(enrichedRoster.map((r) => r.pdfItem), focusedMonthName)}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#F4F8FC] hover:bg-[#EEF5FC] text-[#1A3A5F] text-xs font-black transition cursor-pointer border border-[#DCE7F3]"
+              >
+                <FileText className="w-3.5 h-3.5 text-[#1F5AAA]" />
+                <span>تصدير CSV</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setShowPdfModal(true)}
                 className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1F5AAA] hover:bg-[#194B91] text-white text-xs font-black transition shadow-sm cursor-pointer shrink-0 border border-[#194B91]"
                 title="تصدير كشف درجات ملون ومنسق A4 كملف PDF"
@@ -2846,76 +3425,258 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
             </div>
           </div>
 
-          {/* Enlarged Full-Width Horizontal Scroll Table Container */}
-          <div className="rounded-2xl bg-[#F4F8FC] border border-[#DCE7F3] p-1.5 sm:p-2">
-            <div
-              ref={gradebookTableScrollRef}
-              className="overflow-x-auto rounded-xl bg-white border border-[#DCE7F3] min-h-[340px]"
-            >
-              <table dir="rtl" className="w-full min-w-[640px] text-right text-xs sm:text-sm border-collapse">
-                <thead>
-                  <tr className="bg-[#1F5AAA] text-white font-black border-b border-[#194B91]">
-                    <th className="sticky right-0 z-20 bg-[#1F5AAA] px-3.5 py-3.5 sm:px-4 sm:py-4 min-w-[140px] sm:min-w-[170px] border-l border-[#3771BD] whitespace-nowrap">
-                      اسم الطالب
-                    </th>
-                    <th className="px-3.5 py-3.5 sm:px-4 sm:py-4 text-center whitespace-nowrap">الشهر</th>
-                    <th className="px-3.5 py-3.5 sm:px-4 sm:py-4 text-center whitespace-nowrap">عدد التسليمات</th>
-                    <th className="px-3.5 py-3.5 sm:px-4 sm:py-4 text-center whitespace-nowrap">المجموع</th>
-                    <th className="px-3.5 py-3.5 sm:px-4 sm:py-4 text-center whitespace-nowrap">النسبة%</th>
-                    <th className="px-3.5 py-3.5 sm:px-4 sm:py-4 text-center whitespace-nowrap">التقدير</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 text-slate-800">
-                  {displayedRoster.map((s, sIdx) => {
-                    let badgeBg = 'bg-rose-50 text-rose-800 border-rose-200';
-                    let badgeText = 'ضعيف (هـ)';
-                    if (s.percentage >= 95) {
-                      badgeBg = 'bg-emerald-50 text-emerald-900 border-emerald-200';
-                      badgeText = 'ممتاز (أ)';
-                    } else if (s.percentage >= 85) {
-                      badgeBg = 'bg-[#EEF5FC] text-[#1F5AAA] border-[#C6DCF2]';
-                      badgeText = 'جيد جداً (ب)';
-                    } else if (s.percentage >= 70) {
-                      badgeBg = 'bg-amber-50 text-amber-900 border-amber-200';
-                      badgeText = 'جيد (ج)';
-                    } else if (s.percentage >= 50) {
-                      badgeBg = 'bg-orange-50 text-orange-900 border-orange-200';
-                      badgeText = 'مقبول (د)';
-                    }
+          {/* VIEW 1: MONTHLY 4-COMPONENT ENTRY & SUMMARY TABLE */}
+          {gradebookViewMode === 'monthly_4tabs' && (
+            <div className="rounded-2xl bg-[#F4F8FC] border border-[#DCE7F3] p-1.5 sm:p-2">
+              <div
+                ref={gradebookTableScrollRef}
+                className="overflow-x-auto rounded-xl bg-white border border-[#DCE7F3] min-h-[340px]"
+              >
+                <table dir="rtl" className="w-full min-w-[780px] text-right text-xs sm:text-sm border-collapse">
+                  <thead>
+                    <tr className="bg-[#1F5AAA] text-white font-black border-b border-[#194B91]">
+                      <th className="sticky right-0 z-20 bg-[#1F5AAA] px-3.5 py-3.5 min-w-[150px] border-l border-[#3771BD] whitespace-nowrap">
+                        اسم الطالب
+                      </th>
+                      {showHwCol && (
+                        <th className="px-3 py-3.5 text-center whitespace-nowrap">
+                          1. الواجب (/20)
+                          <span className="block text-[10px] font-semibold text-[#DBEAFE]">يومي • (الصح/المعطى)×20</span>
+                        </th>
+                      )}
+                      {showOralCol && (
+                        <th className="px-3 py-3.5 text-center whitespace-nowrap">
+                          2. الشفهي (/20)
+                          <span className="block text-[10px] font-semibold text-[#DBEAFE]">شهري يدوي • حد أقصى 20</span>
+                        </th>
+                      )}
+                      {showWrittenCol && (
+                        <th className="px-3 py-3.5 text-center whitespace-nowrap">
+                          3. التحريري (/40)
+                          <span className="block text-[10px] font-semibold text-[#DBEAFE]">امتحان شهري واحد • حد 40</span>
+                        </th>
+                      )}
+                      {showBehaviorCol && (
+                        <th className="px-3 py-3.5 text-center whitespace-nowrap">
+                          4. السلوك (/20)
+                          <span className="block text-[10px] font-semibold text-[#DBEAFE]">شهري يدوي • حد أقصى 20</span>
+                        </th>
+                      )}
+                      <th className="px-3 py-3.5 text-center whitespace-nowrap bg-[#184B93]">
+                        مجموع الشهر (/100)
+                      </th>
+                      <th className="px-3 py-3.5 text-center whitespace-nowrap">
+                        {activeTermDef.outcomeLabel} (/20)
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 text-slate-800">
+                    {enrichedRoster.map((row, sIdx) => {
+                      const oralStr = getDraftField(row.st.code, 'oral', row.summary.oralScore);
+                      const writtenStr = getDraftField(row.st.code, 'written', row.summary.writtenScore);
+                      const behStr = getDraftField(row.st.code, 'behavior', row.summary.behaviorScore);
 
-                    return (
-                      <tr key={s.code ? `student-grade-${s.code}-${sIdx}` : `student-grade-idx-${sIdx}`} className="hover:bg-[#F8FAFD] transition">
-                        <td className="sticky right-0 z-10 bg-white px-3.5 py-3.5 sm:px-4 sm:py-4 font-bold text-[#1A3A5F] border-l border-slate-200 whitespace-nowrap">
-                          {s.name}
-                        </td>
-                        <td className="px-3.5 py-3.5 sm:px-4 sm:py-4 text-center whitespace-nowrap">
-                          <span className={`px-2.5 py-1 rounded-full text-[11px] sm:text-xs font-bold border ${isViewingArchive ? 'bg-amber-50 text-amber-900 border-amber-200' : 'bg-[#EEF5FC] text-[#1F5AAA] border-[#C6DCF2]'}`}>
-                            {isViewingArchive ? `${selectedArchive?.month} (مؤرشف)` : `${activeMonth} (الشهر الحالي)`}
+                      const oralInvalid = oralStr !== '' && !validateMonthlyComponentScore('oral', oralStr).valid;
+                      const writtenInvalid = writtenStr !== '' && !validateMonthlyComponentScore('written', writtenStr).valid;
+                      const behInvalid = behStr !== '' && !validateMonthlyComponentScore('behavior', behStr).valid;
+
+                      return (
+                        <tr key={row.st.code ? `student-grade-${row.st.code}-${sIdx}` : `student-grade-idx-${sIdx}`} className="hover:bg-[#F8FAFD] transition">
+                          <td className="sticky right-0 z-10 bg-white px-3.5 py-3 font-bold text-[#1A3A5F] border-l border-slate-200 whitespace-nowrap">
+                            <div>{row.st.name}</div>
+                            <span className="text-[10px] font-semibold text-[#5C7085]">
+                              أيام التسليم: {row.summary.deliveryDaysCount} يوم (معلومة فقط)
+                            </span>
+                          </td>
+
+                          {showHwCol && (
+                            <td className="px-3 py-3 text-center whitespace-nowrap">
+                              <div className="font-mono font-black text-xs text-[#1A3A5F]">
+                                [ {row.summary.homeworkCorrectCount} / {row.summary.homeworkGivenCount} ]
+                              </div>
+                              <div className="mt-1 inline-block px-2.5 py-0.5 rounded-lg bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2] font-black text-xs tabular-nums">
+                                درجة الواجب = {formatScoreNumber(row.summary.homeworkScore)} / {MAX_HOMEWORK_SCORE}
+                              </div>
+                            </td>
+                          )}
+
+                          {showOralCol && (
+                            <td className="px-3 py-3 text-center whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  step="0.5"
+                                  min={0}
+                                  max={MAX_ORAL_SCORE}
+                                  disabled={!canEditMonth}
+                                  value={oralStr}
+                                  onChange={(e) => handleDraftFieldChange(row.st.code, 'oral', e.target.value)}
+                                  placeholder="0..20"
+                                  className={`w-16 px-2 py-1.5 rounded-lg border text-center text-xs font-black tabular-nums focus:outline-none ${
+                                    oralInvalid
+                                      ? 'border-rose-500 bg-rose-50 text-rose-800'
+                                      : !canEditMonth
+                                      ? 'border-slate-200 bg-slate-100 text-slate-500 cursor-not-allowed'
+                                      : 'border-[#C6DCF2] bg-white text-[#1A3A5F] focus:border-[#1F5AAA]'
+                                  }`}
+                                />
+                                <span className="text-[11px] font-bold text-slate-500">/ 20</span>
+                              </div>
+                            </td>
+                          )}
+
+                          {showWrittenCol && (
+                            <td className="px-3 py-3 text-center whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  step="0.5"
+                                  min={0}
+                                  max={MAX_WRITTEN_SCORE}
+                                  disabled={!canEditMonth}
+                                  value={writtenStr}
+                                  onChange={(e) => handleDraftFieldChange(row.st.code, 'written', e.target.value)}
+                                  placeholder="0..40"
+                                  className={`w-16 px-2 py-1.5 rounded-lg border text-center text-xs font-black tabular-nums focus:outline-none ${
+                                    writtenInvalid
+                                      ? 'border-rose-500 bg-rose-50 text-rose-800'
+                                      : !canEditMonth
+                                      ? 'border-slate-200 bg-slate-100 text-slate-500 cursor-not-allowed'
+                                      : 'border-[#C6DCF2] bg-white text-[#1A3A5F] focus:border-[#1F5AAA]'
+                                  }`}
+                                />
+                                <span className="text-[11px] font-bold text-slate-500">/ 40</span>
+                              </div>
+                            </td>
+                          )}
+
+                          {showBehaviorCol && (
+                            <td className="px-3 py-3 text-center whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  step="0.5"
+                                  min={0}
+                                  max={MAX_BEHAVIOR_SCORE}
+                                  disabled={!canEditMonth}
+                                  value={behStr}
+                                  onChange={(e) => handleDraftFieldChange(row.st.code, 'behavior', e.target.value)}
+                                  placeholder="0..20"
+                                  className={`w-16 px-2 py-1.5 rounded-lg border text-center text-xs font-black tabular-nums focus:outline-none ${
+                                    behInvalid
+                                      ? 'border-rose-500 bg-rose-50 text-rose-800'
+                                      : !canEditMonth
+                                      ? 'border-slate-200 bg-slate-100 text-slate-500 cursor-not-allowed'
+                                      : 'border-[#C6DCF2] bg-white text-[#1A3A5F] focus:border-[#1F5AAA]'
+                                  }`}
+                                />
+                                <span className="text-[11px] font-bold text-slate-500">/ 20</span>
+                              </div>
+                            </td>
+                          )}
+
+                          <td className="px-3 py-3 text-center whitespace-nowrap bg-[#F8FBFF]">
+                            <span className="font-mono font-black text-sm text-[#1F5AAA]">
+                              {formatScoreNumber(row.effectiveTotal)} / 100
+                            </span>
+                            <div className="mt-0.5">
+                              <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border ${row.ratingInfo.badgeColor}`}>
+                                {row.ratingInfo.rating}
+                              </span>
+                            </div>
+                          </td>
+
+                          <td className="px-3 py-3 text-center whitespace-nowrap">
+                            {row.termOutcome.isComplete ? (
+                              <span className="px-2.5 py-1 rounded-xl bg-emerald-600 text-white text-xs font-black tabular-nums">
+                                {formatScoreNumber(row.termOutcome.outcomeOutOf20)} / 20
+                              </span>
+                            ) : (
+                              <span className="px-2.5 py-1 rounded-xl bg-amber-50 text-amber-900 border border-amber-200 text-[11px] font-bold">
+                                بانتظار اكتمال 3 شهور ({row.termOutcome.completedMonthsCount}/3)
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* VIEW 2: 3-MONTH TERM COMPARISON SHEET FOR THE SUBJECT */}
+          {gradebookViewMode === 'term_3months' && (
+            <div className="rounded-2xl bg-[#F4F8FC] border border-[#DCE7F3] p-1.5 sm:p-2">
+              <div
+                ref={gradebookTableScrollRef}
+                className="overflow-x-auto rounded-xl bg-white border border-[#DCE7F3] min-h-[340px]"
+              >
+                <table dir="rtl" className="w-full min-w-[880px] text-right text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-[#1F5AAA] text-white font-black border-b border-[#194B91]">
+                      <th className="sticky right-0 z-20 bg-[#1F5AAA] px-3.5 py-3.5 min-w-[150px] border-l border-[#3771BD]">
+                        اسم الطالب
+                      </th>
+                      {activeTermDef.months.map((mName, idx) => (
+                        <th key={mName} className="px-3 py-3.5 text-center border-l border-[#3771BD] min-w-[200px]">
+                          الشهر {idx + 1}: {mName}
+                          <span className="block text-[10px] font-semibold text-[#DBEAFE]">
+                            واجب(20) • شفهي(20) • تحريري(40) • سلوك(20) | المجموع(100)
                           </span>
+                        </th>
+                      ))}
+                      <th className="px-3.5 py-3.5 text-center bg-[#164484] whitespace-nowrap">
+                        {activeTermDef.outcomeLabel} (من 20)
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {enrichedRoster.map((row, rIdx) => (
+                      <tr key={`term-row-${row.st.code}-${rIdx}`} className="hover:bg-[#F8FAFD]">
+                        <td className="sticky right-0 z-10 bg-white px-3.5 py-3 font-bold text-[#1A3A5F] border-l border-slate-200 whitespace-nowrap">
+                          {row.st.name}
                         </td>
-                        <td className="px-3.5 py-3.5 sm:px-4 sm:py-4 text-center whitespace-nowrap">
-                          <span className="px-3 py-1 rounded-full text-xs font-bold bg-[#F4F8FC] text-[#1A3A5F] border border-[#DCE7F3]">
-                            {s.submissionsCount} تسليم
-                          </span>
-                        </td>
-                        <td className="px-3.5 py-3.5 sm:px-4 sm:py-4 text-center font-bold text-[#1A3A5F] whitespace-nowrap">
-                          {s.totalEarned} / {s.totalPossible}
-                        </td>
-                        <td className="px-3.5 py-3.5 sm:px-4 sm:py-4 text-center font-mono font-black text-sm sm:text-base text-[#1F5AAA] whitespace-nowrap">
-                          {s.percentage}%
-                        </td>
-                        <td className="px-3.5 py-3.5 sm:px-4 sm:py-4 text-center whitespace-nowrap">
-                          <span className={`px-3 py-1 rounded-full text-[11px] sm:text-xs font-bold border ${badgeBg}`}>
-                            {badgeText}
-                          </span>
+                        {row.termMonths.map((ms) => (
+                          <td key={`${row.st.code}-${ms.month}`} className="px-2.5 py-2.5 text-center border-l border-slate-200 space-y-1">
+                            <div className="grid grid-cols-4 gap-1 text-[10px] font-bold">
+                              <span className="bg-[#EEF5FC] text-[#1F5AAA] rounded px-1 py-0.5" title="الواجب من 20">
+                                و: {formatScoreNumber(ms.homeworkScore)}
+                              </span>
+                              <span className="bg-slate-100 text-[#1A3A5F] rounded px-1 py-0.5" title="الشفهي من 20">
+                                ش: {ms.oralScore !== null ? formatScoreNumber(ms.oralScore) : '—'}
+                              </span>
+                              <span className="bg-slate-100 text-[#1A3A5F] rounded px-1 py-0.5" title="التحريري من 40">
+                                ت: {ms.writtenScore !== null ? formatScoreNumber(ms.writtenScore) : '—'}
+                              </span>
+                              <span className="bg-slate-100 text-[#1A3A5F] rounded px-1 py-0.5" title="السلوك من 20">
+                                س: {ms.behaviorScore !== null ? formatScoreNumber(ms.behaviorScore) : '—'}
+                              </span>
+                            </div>
+                            <div className="font-mono font-black text-xs text-[#1A3A5F]">
+                              مجموع الشهر: {formatScoreNumber(ms.monthTotal)} / 100
+                            </div>
+                          </td>
+                        ))}
+                        <td className="px-3.5 py-3 text-center bg-[#F8FBFF] font-black">
+                          {row.termOutcome.isComplete ? (
+                            <span className="px-3 py-1 rounded-xl bg-emerald-600 text-white text-xs font-black tabular-nums">
+                              {formatScoreNumber(row.termOutcome.outcomeOutOf20)} / 20
+                            </span>
+                          ) : (
+                            <span className="px-2.5 py-1 rounded-xl bg-amber-50 text-amber-900 border border-amber-200 text-[11px] font-bold">
+                              بانتظار اكتمال 3 شهور
+                            </span>
+                          )}
                         </td>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
-          </div>
+          )}
 
           <div className="flex items-center justify-end gap-1.5 text-[11px] text-slate-600 font-semibold">
             <MoveHorizontal className="w-3.5 h-3.5 text-slate-600" />
@@ -2930,12 +3691,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                   <Archive className="w-6 h-6" />
                 </div>
                 <h3 className="text-base font-black text-center text-[#1A3A5F] mb-2">
-                  أرشفة وترحيل درجات شهر ({activeMonth})
+                  أرشفة وإغلاق درجات شهر ({activeMonth})
                 </h3>
                 <p className="text-xs text-slate-700 text-center leading-relaxed mb-6">
-                  هل أنت متأكد من أرشفة وترحيل كشف درجات شهر <strong className="text-[#1F5AAA]">({activeMonth})</strong>؟
+                  هل أنت متأكد من أرشفة وإغلاق كشف درجات شهر <strong className="text-[#1F5AAA]">({activeMonth})</strong>؟
                   <br />
-                  سيتم تجميد وحفظ جميع درجات الطلاب الحالية في وثيقة أرشيف معتمدة للشهر في النظام، وبدء كشف درجات نظيف وجديد للشهر القادم.
+                  سيتم حفظ سجل هذا الشهر بالكامل (الـ 4 تبويبات من 100) وإغلاقه بحيث لا يُسمح بتعديله لاحقاً إلا بصلاحية مدير المدرسة، وبدء شهر جديد بعده.
                 </p>
 
                 <div className="flex items-center flex-wrap gap-2.5">
@@ -2953,7 +3714,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                     ) : (
                       <>
                         <CheckCircle2 className="w-4 h-4" />
-                        <span>تأكيد الأرشفة وبدء شهر جديد</span>
+                        <span>تأكيد الإغلاق والأرشفة</span>
                       </>
                     )}
                   </button>
@@ -2974,79 +3735,173 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
           <GradeSheetPdfModal
             isOpen={showPdfModal}
             onClose={() => setShowPdfModal(false)}
-            roster={displayedRoster}
+            roster={enrichedRoster.map((r) => r.pdfItem)}
             schoolName={formatArabicSchoolName(session.schoolName, session.schoolId)}
             teacherName={session.name}
-            subject={session.subject || 'العلوم'}
+            subject={canonicalSubjectForGrading(teacherSubject)}
             gradeLabel={teacherGradeLabel}
-            monthLabel={isViewingArchive ? (selectedArchive?.month || 'مؤرشف') : activeMonth}
+            monthLabel={focusedMonthName}
             isArchive={isViewingArchive}
             archiveDate={selectedArchive?.archivedAt}
           />
         </div>
-      )}
+        );
+      })()}
 
 
-      {/* TAB 4: CIRCULARS / CIRCULARS ARCHIVE FOLDERS */}
-      {activeTab === 'announcements' && isCircularsArchiveFolderView && !openedCircularsArchiveMonth && (
-        <div className="space-y-4">
-          <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#DCE7F3] shadow-sm flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="p-2.5 bg-[#EEF5FC] text-[#1F5AAA] rounded-xl border border-[#C6DCF2]">
-                <Archive className="w-5 h-5" />
+      {/* TAB 4: CIRCULARS (Active Unread) / CIRCULARS ARCHIVE FOLDERS (Read & Collapsed by Day/Date) */}
+      {activeTab === 'announcements' && isCircularsArchiveFolderView && !openedCircularsArchiveMonth && (() => {
+        const archivedTeacherCirculars = teacherCirculars.filter(
+          (c) => isCircularReadByUser(c, session.code) || Boolean(c.isRead)
+        );
+        return (
+          <div className="space-y-4">
+            <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#DCE7F3] shadow-sm flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 bg-[#EEF5FC] text-[#1F5AAA] rounded-xl border border-[#C6DCF2]">
+                  <Archive className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-black text-base text-[#1A3A5F]">أرشيف التعاميم الإدارية ({archivedTeacherCirculars.length})</h3>
+                  <p className="text-xs text-slate-600 font-semibold mt-0.5">
+                    التعاميم المقروءة والمؤرشفة مصنفة بالشهر والتاريخ واليوم ومطوية • {getGradeLabelAr(teacherGrade)} • {ACADEMIC_YEAR_FULL_AR}
+                  </p>
+                </div>
               </div>
-              <div>
-                <h3 className="font-black text-base text-[#1A3A5F]">أرشيف التعاميم الإدارية</h3>
-                <p className="text-xs text-slate-600 font-semibold mt-0.5">
-                  اختر مجلد الشهر لاستعراض التعاميم والتوجيهات المؤرشفة
-                </p>
-              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsCircularsArchiveFolderView(false);
+                  setOpenedCircularsArchiveMonth(null);
+                  setExpandedCircularDayKeys({});
+                  setActiveSidebarView('dashboard');
+                }}
+                className="px-4 py-2 rounded-xl bg-[#1F5AAA] hover:bg-[#194B91] text-white text-xs font-black flex items-center gap-1.5 transition shadow-sm cursor-pointer border border-[#194B91]"
+              >
+                <ArrowRight className="w-4 h-4" />
+                <span>العودة للتعاميم النشطة</span>
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setIsCircularsArchiveFolderView(false);
-                setOpenedCircularsArchiveMonth(null);
-                setActiveSidebarView('dashboard');
-              }}
-              className="px-4 py-2 rounded-xl bg-[#1F5AAA] hover:bg-[#194B91] text-white text-xs font-black flex items-center gap-1.5 transition shadow-sm cursor-pointer border border-[#194B91]"
-            >
-              <ArrowRight className="w-4 h-4" />
-              <span>العودة للتعاميم المباشرة</span>
-            </button>
-          </div>
 
-          <ComputerMonthFoldersGrid
-            currentMonth={activeMonth}
-            getCountForMonth={(m) =>
-              teacherCirculars.filter((anc) => {
-                const mVal = (anc as any).month;
-                const resolved =
-                  mVal && (ACADEMIC_MONTHS as readonly string[]).includes(mVal)
-                    ? mVal
-                    : getAcademicMonthFromTimestamp(getQuestionTimestamp(anc) || Date.now());
-                return resolved === m;
-              }).length
-            }
-            unitLabel="تعميم"
-            headerTitle="مجلدات أرشيف التعاميم الشهرية — اضغط لفتح المجلد:"
-            onSelectMonth={(monthName) => setOpenedCircularsArchiveMonth(monthName)}
-          />
-        </div>
-      )}
+            <ComputerMonthFoldersGrid
+              currentMonth={activeMonth}
+              getCountForMonth={(m) =>
+                archivedTeacherCirculars.filter((anc) => {
+                  const mVal = (anc as any).month;
+                  const resolved =
+                    mVal && (ACADEMIC_MONTHS as readonly string[]).includes(mVal)
+                      ? mVal
+                      : getAcademicMonthFromTimestamp(anc.archivedAt || anc.lastReadAt || getQuestionTimestamp(anc) || Date.now());
+                  return resolved === m;
+                }).length
+              }
+              unitLabel="تعميم"
+              headerTitle="مجلدات أرشيف التعاميم الشهرية — اضغط لفتح المجلد:"
+              onSelectMonth={(monthName) => {
+                setOpenedCircularsArchiveMonth(monthName);
+                setExpandedCircularDayKeys({});
+              }}
+            />
+          </div>
+        );
+      })()}
 
       {activeTab === 'announcements' && (!isCircularsArchiveFolderView || openedCircularsArchiveMonth) && (() => {
+        const activeUnreadCirculars = teacherCirculars.filter(
+          (c) => !isCircularReadByUser(c, session.code) && !c.isRead
+        );
+        const archivedTeacherCirculars = teacherCirculars.filter(
+          (c) => isCircularReadByUser(c, session.code) || Boolean(c.isRead)
+        );
         const displayedCirculars =
           isCircularsArchiveFolderView && openedCircularsArchiveMonth
-            ? teacherCirculars.filter((anc) => {
+            ? archivedTeacherCirculars.filter((anc) => {
                 const mVal = (anc as any).month;
                 const resolved =
                   mVal && (ACADEMIC_MONTHS as readonly string[]).includes(mVal)
                     ? mVal
-                    : getAcademicMonthFromTimestamp(getQuestionTimestamp(anc) || Date.now());
+                    : getAcademicMonthFromTimestamp(anc.archivedAt || anc.lastReadAt || getQuestionTimestamp(anc) || Date.now());
                 return resolved === openedCircularsArchiveMonth;
               })
-            : teacherCirculars;
+            : activeUnreadCirculars;
+
+        const dayMap = new Map<string, typeof displayedCirculars>();
+        if (isCircularsArchiveFolderView && openedCircularsArchiveMonth) {
+          displayedCirculars.forEach((anc) => {
+            const ts = anc.archivedAt || anc.lastReadAt || getQuestionTimestamp(anc) || Date.now();
+            const dKey = formatDayKeyFromTimestamp(ts);
+            const arr = dayMap.get(dKey) || [];
+            arr.push(anc);
+            dayMap.set(dKey, arr);
+          });
+        }
+        const circularDayGroups = Array.from(dayMap.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+
+        const renderTeacherCircularCard = (anc: Announcement & { isRead?: boolean }, ancIdx: number) => {
+          const displaySender =
+            anc.senderName && !isGenericPrincipalSender(anc.senderName)
+              ? anc.senderName
+              : getSchoolPrincipalName(anc.schoolId || session.schoolId, session.schoolName);
+          const alreadyRead = isCircularReadByUser(anc, session.code) || Boolean(anc.isRead);
+          return (
+            <div
+              key={anc.id ? `anc-${anc.id}-${ancIdx}` : `anc-idx-${ancIdx}`}
+              className={`rounded-2xl p-5 border shadow-sm flex flex-col justify-between transition ${
+                alreadyRead
+                  ? 'bg-white border-[#DCE7F3]'
+                  : 'bg-[#F4F8FD] border-2 border-[#9BBEDF]'
+              }`}
+            >
+              <div>
+                <div className="flex items-center justify-between flex-wrap gap-1.5 mb-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {!alreadyRead && (
+                      <span className="w-2.5 h-2.5 rounded-full bg-[#1F5AAA] animate-pulse" title="تعميم جديد بانتظار القراءة" />
+                    )}
+                    <span
+                      className={`text-[11px] font-bold px-2.5 py-0.5 rounded-md ${
+                        anc.priority === 'عاجل'
+                          ? 'bg-rose-50 text-rose-800 border border-rose-200'
+                          : 'bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2]'
+                      }`}
+                    >
+                      {anc.priority}
+                    </span>
+                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-md bg-[#F4F8FC] text-[#1A3A5F] border border-[#DCE7F3]">
+                      {formatAnnouncementTargetGradesAr(anc.targetGrades)}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-600 font-semibold">{anc.createdAt}</span>
+                </div>
+
+                <h4 className="font-black text-sm mb-1 text-[#1A3A5F]">
+                  {anc.title}
+                </h4>
+                <p className="text-xs text-slate-600 leading-relaxed mb-3 font-medium whitespace-pre-wrap">{anc.content}</p>
+              </div>
+
+              <div className="pt-3 border-t border-slate-200 text-[11px] text-slate-600 flex items-center justify-between flex-wrap gap-2 font-semibold">
+                <span>صادر عن: {displaySender}</span>
+                {!alreadyRead ? (
+                  <button
+                    type="button"
+                    disabled={markingCircularId === anc.id}
+                    onClick={() => handleMarkTeacherCircularRead(anc)}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 transition shadow-xs cursor-pointer disabled:opacity-60"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>{markingCircularId === anc.id ? 'جاري الأرشفة...' : 'تمت القراءة (نقل للأرشيف)'}</span>
+                  </button>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-emerald-700 font-black">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>مقروء ومؤرشف</span>
+                  </span>
+                )}
+              </div>
+            </div>
+          );
+        };
 
         return (
           <div className="space-y-4">
@@ -3060,100 +3915,144 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
                   )}
                   <span>
                     {isCircularsArchiveFolderView
-                      ? `مجلد تعاميم شهر (${openedCircularsArchiveMonth})`
-                      : 'التعاميم والتوجيهات الإدارية الموجهة للمعلمين'}
+                      ? `مجلد تعاميم شهر (${openedCircularsArchiveMonth}) — ${getGradeLabelAr(teacherGrade)}`
+                      : 'التعاميم والملاحظات الموجهة للمعلمين'}
                   </span>
                 </h3>
                 <p className="text-xs text-slate-600 font-semibold mt-0.5">
-                  اضغط على التعميم لتمييزه كمقروء وتقليل شارة التنبيهات
+                  {isCircularsArchiveFolderView
+                    ? `التعاميم المقروءة والمؤرشفة بالتاريخ واليوم ومطوية (${ACADEMIC_YEAR_FULL_AR})`
+                    : 'اقرأ التعميم واضغط على "تمت القراءة (نقل للأرشيف)" لأرشفته بالتاريخ واليوم'}
                 </p>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
-                {isCircularsArchiveFolderView && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {isCircularsArchiveFolderView ? (
                   <button
                     type="button"
-                    onClick={() => setOpenedCircularsArchiveMonth(null)}
+                    onClick={() => {
+                      setOpenedCircularsArchiveMonth(null);
+                      setExpandedCircularDayKeys({});
+                    }}
                     className="px-3 py-1.5 rounded-xl bg-[#EEF5FC] hover:bg-[#DCEAF9] text-[#1F5AAA] border border-[#C6DCF2] text-xs font-black flex items-center gap-1 cursor-pointer"
                   >
                     <ArrowRight className="w-3.5 h-3.5" />
                     <span>مجلدات التعاميم</span>
                   </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsCircularsArchiveFolderView(true);
+                      setOpenedCircularsArchiveMonth(null);
+                      setExpandedCircularDayKeys({});
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-[#EEF5FC] hover:bg-[#DCEAF9] text-[#1F5AAA] border border-[#C6DCF2] text-xs font-black flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Archive className="w-3.5 h-3.5" />
+                    <span>أرشيف التعاميم ({archivedTeacherCirculars.length})</span>
+                  </button>
                 )}
                 <span className="px-3 py-1.5 rounded-xl bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2] text-xs font-bold tabular-nums">
-                  {displayedCirculars.length} تعاميم معتمدة
+                  {displayedCirculars.length} {isCircularsArchiveFolderView ? 'تعميم مؤرشف' : 'بانتظار القراءة'}
                 </span>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {displayedCirculars.length === 0 ? (
-                <div className="col-span-full bg-white rounded-2xl p-8 border border-[#DCE7F3] text-center text-slate-600 font-bold text-xs sm:text-sm">
-                  {isCircularsArchiveFolderView
-                    ? `لا توجد تعاميم مؤرشفة في مجلد شهر (${openedCircularsArchiveMonth})`
-                    : 'لا توجد تعاميم مرسلة من مدير المدرسة حالياً'}
+            {isCircularsArchiveFolderView && openedCircularsArchiveMonth ? (
+              circularDayGroups.length === 0 ? (
+                <div className="bg-white rounded-2xl p-8 border border-[#DCE7F3] text-center text-slate-600 font-bold text-xs sm:text-sm">
+                  لا توجد تعاميم مؤرشفة في مجلد شهر ({openedCircularsArchiveMonth})
                 </div>
               ) : (
-                displayedCirculars.map((anc, ancIdx) => {
-                  const displaySender =
-                    anc.senderName && !isGenericPrincipalSender(anc.senderName)
-                      ? anc.senderName
-                      : getSchoolPrincipalName(anc.schoolId || session.schoolId, session.schoolName);
-                  return (
-                    <div
-                      key={anc.id ? `anc-${anc.id}-${ancIdx}` : `anc-idx-${ancIdx}`}
-                      onClick={() => {
-                        if (!anc.isRead) {
-                          setTeacherCirculars((prev) =>
-                            prev.map((c) => (c.id === anc.id ? { ...c, isRead: true } : c))
-                          );
-                        }
-                      }}
-                      className={`rounded-2xl p-5 border shadow-sm flex flex-col justify-between transition cursor-pointer ${
-                        anc.isRead
-                          ? 'bg-white border-[#DCE7F3]'
-                          : 'bg-[#F4F8FD] border-2 border-[#9BBEDF]'
-                      }`}
-                    >
-                      <div>
-                        <div className="flex items-center justify-between flex-wrap gap-1.5 mb-2">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {!anc.isRead && (
-                              <span className="w-2.5 h-2.5 rounded-full bg-[#1F5AAA] animate-pulse" title="تعميم جديد غير مقروء" />
+                <div className="space-y-3">
+                  {circularDayGroups.map(([dayKey, dayItems]) => {
+                    const isExpanded = Boolean(expandedCircularDayKeys[dayKey]);
+                    const sortedDayItems = [...dayItems].sort(
+                      (a, b) =>
+                        (b.archivedAt || b.lastReadAt || getQuestionTimestamp(b) || 0) -
+                        (a.archivedAt || a.lastReadAt || getQuestionTimestamp(a) || 0)
+                    );
+                    return (
+                      <div
+                        key={`t-cir-day-${dayKey}`}
+                        className="bg-white rounded-2xl border border-[#DCE7F3] shadow-2xs overflow-hidden transition-colors"
+                      >
+                        <button
+                          type="button"
+                          aria-expanded={isExpanded}
+                          onClick={() =>
+                            setExpandedCircularDayKeys((prev) => ({
+                              ...prev,
+                              [dayKey]: !prev[dayKey],
+                            }))
+                          }
+                          className={`w-full px-4 py-3.5 flex items-center justify-between gap-3 text-right transition-colors cursor-pointer ${
+                            isExpanded
+                              ? 'bg-[#EEF5FC] border-b border-[#C6DCF2]'
+                              : 'bg-white hover:bg-[#F4F8FC]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            {isExpanded ? (
+                              <FolderOpen className="w-5 h-5 text-amber-600 shrink-0" />
+                            ) : (
+                              <Folder className="w-5 h-5 text-amber-500 fill-amber-200/60 shrink-0" />
                             )}
-                            <span
-                              className={`text-[11px] font-bold px-2.5 py-0.5 rounded-md ${
-                                anc.priority === 'عاجل'
-                                  ? 'bg-rose-50 text-rose-800 border border-rose-200'
-                                  : 'bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2]'
-                              }`}
-                            >
-                              {anc.priority}
-                            </span>
-                            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-md bg-[#F4F8FC] text-[#1A3A5F] border border-[#DCE7F3]">
-                              {formatAnnouncementTargetGradesAr(anc.targetGrades)}
+                            <span className="text-xs sm:text-sm font-black text-[#1A3A5F] truncate">
+                              {formatArabicDayLabel(dayKey)}
                             </span>
                           </div>
-                          <span className="text-[11px] text-slate-600 font-semibold">{anc.createdAt}</span>
+                          <div className="flex items-center gap-2.5 shrink-0">
+                            <span className="text-xs font-black text-[#1F5AAA] tabular-nums">
+                              {sortedDayItems.length} تعميم
+                            </span>
+                            <ChevronDown
+                              className={`w-4 h-4 text-[#1F5AAA] transition-transform duration-300 ${
+                                isExpanded ? 'rotate-180' : ''
+                              }`}
+                            />
+                          </div>
+                        </button>
+                        <div
+                          className={`grid transition-[grid-template-rows,opacity] duration-300 ${
+                            isExpanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+                          }`}
+                        >
+                          <div className="overflow-hidden">
+                            <div className="p-3 sm:p-4 bg-[#F8FAFD] grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                              {sortedDayItems.map((anc, ancIdx) => renderTeacherCircularCard(anc, ancIdx))}
+                            </div>
+                          </div>
                         </div>
-
-                        <h4 className="font-black text-sm mb-1 text-[#1A3A5F]">
-                          {anc.title}
-                        </h4>
-                        <p className="text-xs text-slate-600 leading-relaxed mb-3 font-medium">{anc.content}</p>
                       </div>
-
-                      <div className="pt-2 border-t border-slate-200 text-[11px] text-slate-600 flex items-center justify-between flex-wrap gap-1.5 font-semibold">
-                        <span>صادر عن: {displaySender}</span>
-                        {!anc.isRead && (
-                          <span className="text-[11px] text-[#1F5AAA] font-black">انقر للتمييز كمقروء ✓</span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
+                    );
+                  })}
+                </div>
+              )
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {displayedCirculars.length === 0 ? (
+                  <div className="col-span-full bg-white rounded-2xl p-8 border border-[#DCE7F3] text-center text-slate-600 font-bold text-xs sm:text-sm space-y-2">
+                    <p>لا توجد تعاميم غير مقروءة موجهة لك حالياً</p>
+                    {archivedTeacherCirculars.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsCircularsArchiveFolderView(true);
+                          setOpenedCircularsArchiveMonth(null);
+                        }}
+                        className="px-4 py-2 rounded-xl bg-[#EEF5FC] text-[#1F5AAA] border border-[#C6DCF2] text-xs font-black cursor-pointer"
+                      >
+                        عرض أرشيف التعاميم المقروءة ({archivedTeacherCirculars.length})
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  displayedCirculars.map((anc, ancIdx) => renderTeacherCircularCard(anc, ancIdx))
+                )}
+              </div>
+            )}
           </div>
         );
       })()}
@@ -3262,7 +4161,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ session }) =
               setActiveTab('announcements');
               setIsCircularsArchiveFolderView(false);
               setOpenedCircularsArchiveMonth(null);
-              setTeacherCirculars((prev) => prev.map((c) => ({ ...c, isRead: true })));
             }}
             className={`min-h-[48px] py-1.5 px-1 rounded-2xl sm:rounded-full flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1 relative transition-all cursor-pointer ${
               activeTab === 'announcements' && !isRecommendationsModalOpen
